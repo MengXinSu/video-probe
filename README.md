@@ -85,14 +85,14 @@ apk add font-dejavu
 
 ### 1. 放脚本
 
-把 `toolpkg/` 下的两个脚本都放到下面任一位置：
+把 `toolpkg/` 下的脚本放到下面任一位置：
 
 ```
 /sdcard/Download/video_core/
 /sdcard/video_core/
 ```
 
-需要 `vprobe.sh`（视频模式）和 `screencap.sh`（屏幕模式）。
+需要三个脚本：`vprobe.sh`（视频）、`screencap.sh`（屏幕）、`cleanup.sh`（清理）。
 
 或者放在任意目录，设置环境变量：
 
@@ -157,7 +157,7 @@ probe(source="BV1xxx", from="1:30", to="3:00")
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `source` | 必填 | 视频来源，或 `"screen"` |
+| `source` | 必填 | 视频来源，或 `"screen"`、`"cleanup"` |
 | `grid` | `3x3` | 网格，最大 `8x8` = 64 格 |
 | `tile` | `720` | 单格宽度像素，240–1280 |
 | `from` | 无 | 起始时间，`90` / `1:30` / `1:02:03` |
@@ -166,6 +166,7 @@ probe(source="BV1xxx", from="1:30", to="3:00")
 | `duration` | `20` | 屏幕模式：观察时长（秒） |
 | `interval` | `1.2` | 屏幕模式：截屏间隔（秒） |
 | `threshold` | `12` | 屏幕模式：变化分阈值（0-255），越大越不敏感 |
+| `cleanup` | 无 | 清理旧产物。传天数，0 = 清空全部 |
 
 ### 屏幕模式用法
 
@@ -225,6 +226,46 @@ DUP_THRESHOLD=15    去重阈值（越大越激进，默认 10）
 
 ```bash
 bash screencap.sh /path/to/screenshots --grid 3x3 --threshold 20
+```
+
+---
+
+## 清理
+
+产物和缓存会累积，需要主动清理。**不会自动跑**——没有定时器，没有后台进程。
+
+```js
+// 清 3 天前的（默认）
+probe(source="cleanup")
+
+// 清空全部
+probe(source="cleanup", cleanup=0)
+
+// 清 7 天前的
+probe(source="cleanup", cleanup=7)
+```
+
+清理对象：
+
+| 目录 | 说明 |
+|---|---|
+| `vprobe_out/` | 抽帧产物 |
+| `vprobe_shots/` | 截图临时目录 |
+| `/tmp/vprobe_cache/` | 下载的视频（比产物早 2 天清） |
+
+**保护措施：**
+
+- 脚本默认 dry-run，要 `--run` 才真删
+- 正在使用的目录会跳过（检查 `.tmp` 里有没有活跃文件）
+- 不常驻、不定时器、不自动跑
+
+单独用脚本：
+
+```bash
+bash cleanup.sh                 # 只看不删
+bash cleanup.sh --run           # 真删
+bash cleanup.sh --run --days 7  # 删 7 天前的
+bash cleanup.sh --all --run     # 清空全部
 ```
 
 ---
@@ -320,6 +361,7 @@ Blocked by ArgusSecurityPlugin Uifid Not Found
 | 重复画面占位 | 网格里多格是同一张幻灯片 | 已用 dHash 去重，阈值可调 |
 | `copy_file` 报 Permission denied | 目标路径不是 VFS 格式 | 用 `/virtual/android/sdcard/...`，不能用 `/tmp` |
 | 同名包导入不覆盖 | 报「已存在」但 enable 又说找不到 | 要同时改 `toolpkg_id`、子包 `id`、入口文件名 |
+| `cleanup=0` 被当成 falsy | 想清空却清了 3 天 | 用 `isNaN` 判断，不用 `||` |
 
 ---
 
@@ -344,6 +386,10 @@ Blocked by ArgusSecurityPlugin Uifid Not Found
 
 Android 的 `screencap` 约 600ms/张，所以采样率上限约 0.8fps。
 
+### 清理
+
+清空全部产物和缓存：释放 **89.8 MB**（15 项）。
+
 ---
 
 ## 文件结构
@@ -358,7 +404,8 @@ Android 的 `screencap` 约 600ms/张，所以采样率上限约 0.8fps。
 │   └── video_probe.js     插件逻辑
 └── toolpkg/
     ├── vprobe.sh          视频抽帧核心
-    └── screencap.sh       屏幕筛选拼图
+    ├── screencap.sh       屏幕筛选拼图
+    └── cleanup.sh         产物与缓存清理
 ```
 
 ---
