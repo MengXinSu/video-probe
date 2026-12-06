@@ -77,6 +77,7 @@ frame_diff() {
     local a="$1"
     local b="$2"
 
+    # 两个缩略图逐像素差
     local score
     score=$(ffmpeg -v error -i "$a" -i "$b" \
         -filter_complex "[0:v]scale=64:36,format=gray[x];[1:v]scale=64:36,format=gray[y];[x][y]blend=all_mode=difference,format=gray,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-" \
@@ -87,13 +88,16 @@ frame_diff() {
         score="0"
     fi
 
+    # 输出整数
     awk -v s="$score" 'BEGIN { printf "%d", s + 0.5 }'
 }
 
 # ---------------------------------------------------------------- 筛帧
 
 FRAMES=()
+declare -a FRAME_FILES=()
 
+# 收集所有截图，按文件名排序（通常带时间戳）
 while IFS= read -r f; do
     FRAMES+=("$f")
 done < <(find "$SRC_DIR" -maxdepth 1 -type f \( -name '*.png' -o -name '*.jpg' -o -name '*.jpeg' \) | sort)
@@ -176,6 +180,7 @@ if [ $(( FINAL_COUNT % COLS )) -ne 0 ]; then
     done
 fi
 
+# 还是除不开（比如 7 帧）→ 重复最后一帧补满
 # 帧数太少时不要复制填充（会出重复画面），直接用小网格
 if [ $(( FINAL_COUNT % FIT_COLS )) -ne 0 ]; then
     # 先试 1 列（竖排），再试其他组合
