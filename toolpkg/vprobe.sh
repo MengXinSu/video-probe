@@ -6,13 +6,13 @@
 # 不依赖任何平台，本地视频就能跑。平台接入是另一层的事。
 #
 # 输出四件套：
-#   sheet.jpg      九宫格拼图（总览，看叙事线）
+#   sheet.jpg      网格拼图（总览，看叙事线）
 #   subs.jpg       字幕条版（裁底部放大，读字用）
 #   frames/        原始单帧（原分辨率保留，要细节时调）
 #   stamps/        时间戳标注单帧（叠了 mm:ss，方便定位）
 #
 # 用法：
-#   ./vprobe.sh <视频路径> [选项]
+#   ./vprobe.sh <视频路径|B站链接|BV号> [选项]
 #
 # 选项：
 #   --grid 3x3        网格，默认 3x3，最大 8x8=64 格
@@ -28,7 +28,12 @@
 #   --quality 2       JPEG 质量，默认 2（1-31，越小越好）
 #   --json            输出 JSON 结果（给程序调用）
 #
-# 依赖：ffmpeg / ffprobe（proot Alpine: apk add ffmpeg）
+# 环境变量：
+#   DEDUP=0           关掉去重
+#   DUP_THRESHOLD=15  去重阈值（越大越激进，默认 10）
+#   VPROBE_CACHE      下载缓存目录，默认 /tmp/vprobe_cache
+#
+# 依赖：ffmpeg / ffprobe / node（proot Alpine: apk add ffmpeg nodejs）
 # ============================================================================
 
 set -euo pipefail
@@ -639,15 +644,38 @@ fi
 
 SHEET="$OUT_DIR/sheet.jpg"
 
-# 最后一屏不满时按实际帧数算行数，避免右下留黑块
-TILE_ROWS=$(( (FRAME_COUNT + COLS - 1) / COLS ))
+# 网格自适应：让格子正好填满，避免右下留黑块。
+# 帧数除不尽原网格时，挑一个能整除的列数（8 帧 → 4x2，比 3x3 好）；
+# 实在除不开（比如 7 帧）就把最后一帧重复填满。
+FIT_COLS=$COLS
+FIT_ROWS=$ROWS
+
+if [ $(( FRAME_COUNT % COLS )) -ne 0 ]; then
+    for c in $COLS 4 5 6 3 2; do
+        if [ "$FRAME_COUNT" -ge "$c" ] && [ $(( FRAME_COUNT % c )) -eq 0 ]; then
+            FIT_COLS=$c
+            FIT_ROWS=$(( FRAME_COUNT / c ))
+            break
+        fi
+    done
+fi
+
+if [ $(( FRAME_COUNT % FIT_COLS )) -ne 0 ]; then
+    FIT_ROWS=$(( (FRAME_COUNT + FIT_COLS - 1) / FIT_COLS ))
+    NEED=$(( FIT_ROWS * FIT_COLS - FRAME_COUNT ))
+    LAST=$(( FRAME_COUNT - 1 ))
+    for (( p = 0; p < NEED; p++ )); do
+        cp "$TMP_DIR/f$(printf '%02d' "$LAST").jpg" "$TMP_DIR/f$(printf '%02d' "$FRAME_COUNT").jpg"
+        FRAME_COUNT=$(( FRAME_COUNT + 1 ))
+    done
+fi
 
 ffmpeg -y -loglevel error -i "$TMP_DIR/f%02d.jpg" \
-    -vf "scale=${TILE}:-1,format=yuvj420p,tile=${COLS}x${TILE_ROWS}" \
+    -vf "scale=${TILE}:-1,format=yuvj420p,tile=${FIT_COLS}x${FIT_ROWS}" \
     -frames:v 1 "$SHEET" 2>/dev/null || true
 
 if [ ! -f "$SHEET" ] || [ ! -s "$SHEET" ]; then
-    echo "九宫格拼图失败" >&2
+    echo "拼图失败" >&2
     rm -rf "$TMP_DIR"
     exit 5
 fi
