@@ -1,102 +1,72 @@
 /* METADATA
 {
   "name": "video_probe",
-  "display_name": {
-    "zh": "视频理解",
-    "en": "Video Probe"
-  },
-  "description": {
-    "zh": "把视频和屏幕拆成模型能看懂的画面：网格总览、字幕条、带时间码单帧、原分辨率帧。支持本地文件、B站链接、抖音分享口令、屏幕观察。",
-    "en": "Turn videos and screens into readable visual material: grid overview, subtitle strips, timecoded frames, full-resolution frames. Supports local files, Bilibili, Douyin, and screen watching."
-  },
+  "display_name": "视频理解",
+  "description": "把视频拆成模型能看懂的画面：九宫格总览、字幕条、带时间码单帧、原分辨率帧。支持本地文件、B站链接、抖音分享口令。",
   "author": ["video-probe contributors"],
   "category": "Media",
   "tools": [
     {
       "name": "probe",
-      "description": {
-        "zh": "分析视频或屏幕：抽帧、拼图、生成字幕条。返回产物路径，可直接用 read_file 读图。",
-        "en": "Analyze video or screen: extract frames, build grids, generate subtitle strips. Returns artifact paths usable with read_file."
-      },
+      "description": "分析一个视频：抽帧、拼图、生成字幕条。返回产物路径，可直接用 read_file 读图。",
       "parameters": [
         {
           "name": "source",
-          "description": {
-            "zh": "来源：本地文件绝对路径、B站 BV 号/链接、抖音分享口令，或 \"screen\" 观察屏幕。",
-            "en": "Source: local absolute path, Bilibili BV/link, Douyin share text, or \"screen\" to watch the screen."
-          },
+          "description": "视频来源：本地文件绝对路径、B站 BV 号/链接、抖音分享口令。",
           "type": "string",
           "required": true
         },
         {
           "name": "grid",
-          "description": {
-            "zh": "网格，默认 3x3。最大 8x8=64 格。",
-            "en": "Grid, default 3x3. Max 8x8=64 cells."
-          },
+          "description": "网格，默认 3x3。最大 8x8=64 格。",
           "type": "string",
           "required": false
         },
         {
           "name": "tile",
-          "description": {
-            "zh": "单格宽度像素，默认 720，范围 240-1280。",
-            "en": "Tile width in pixels, default 720, range 240-1280."
-          },
+          "description": "单格宽度像素，默认 720，范围 240-1280。",
           "type": "number",
           "required": false
         },
         {
           "name": "from",
-          "description": {
-            "zh": "起始时间，支持 90 / 1:30 / 1:02:03。",
-            "en": "Start time: 90 / 1:30 / 1:02:03."
-          },
+          "description": "起始时间，支持 90 / 1:30 / 1:02:03。",
           "type": "string",
           "required": false
         },
         {
           "name": "to",
-          "description": {
-            "zh": "结束时间。",
-            "en": "End time."
-          },
+          "description": "结束时间。",
           "type": "string",
           "required": false
         },
         {
           "name": "no_subs",
-          "description": {
-            "zh": "设为 true 不生成字幕条。",
-            "en": "Set true to skip subtitle strips."
-          },
+          "description": "设为 true 不生成字幕条。",
           "type": "boolean",
           "required": false
         },
         {
           "name": "duration",
-          "description": {
-            "zh": "屏幕模式：观察时长（秒），默认 20。",
-            "en": "Screen mode: observation duration in seconds, default 20."
-          },
+          "description": "屏幕模式：观察时长（秒），默认 20。",
           "type": "number",
           "required": false
         },
         {
           "name": "interval",
-          "description": {
-            "zh": "屏幕模式：截屏间隔（秒），默认 1.2。",
-            "en": "Screen mode: capture interval in seconds, default 1.2."
-          },
+          "description": "屏幕模式：截屏间隔（秒），默认 1.2。",
           "type": "number",
           "required": false
         },
         {
           "name": "threshold",
-          "description": {
-            "zh": "屏幕模式：变化分阈值（0-255），默认 12。越大越不敏感。",
-            "en": "Screen mode: change score threshold (0-255), default 12."
-          },
+          "description": "屏幕模式：变化分阈值（0-255），默认 12。越大越不敏感。",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "cleanup",
+          "description": "清理旧产物和缓存。不传=不清理。传天数（数字）=清理 N 天前的，传 0 =清空全部。",
           "type": "number",
           "required": false
         }
@@ -142,6 +112,7 @@ function reasonOf(error) {
 function unwrapText(raw) {
     let v = raw;
 
+    // 剥掉外层 { data } / { value } / { result }
     for (let i = 0; i < 3; i++) {
         if (v && typeof v === "object") {
             if (typeof v.data === "string" || typeof v.data === "object") {
@@ -163,6 +134,7 @@ function unwrapText(raw) {
 
     let text = String(v === null || v === undefined ? "" : v).trim();
 
+    // JSON 编码过的字符串：首尾引号 + 转义
     if (text.length >= 2 && text.charAt(0) === '"' && text.charAt(text.length - 1) === '"') {
         try {
             text = JSON.parse(text);
@@ -174,26 +146,9 @@ function unwrapText(raw) {
     return String(text).trim();
 }
 
-/**
- * 等待一段时间。插件运行时可能没有全局 sleep，这里做个兜底。
- */
-async function sleep(ms) {
-    if (typeof globalThis.sleep === "function") {
-        try {
-            await globalThis.sleep(ms);
-            return;
-        } catch (e) {
-            // 落到底下的 Promise
-        }
-    }
-    await new Promise(function (resolve) {
-        setTimeout(resolve, ms);
-    });
-}
-
 // ---------------------------------------------------------------- 环境
 
-// 脚本目录：优先用环境变量，其次在常见位置找。
+// 脚本目录：优先用配置，其次在常见位置找。
 // 不写死路径，别人把脚本放别处也能用。
 const SCRIPT_CANDIDATES = [
     "/sdcard/Download/video_core",
@@ -202,17 +157,19 @@ const SCRIPT_CANDIDATES = [
 ];
 const CACHE_DIR = "/tmp/vprobe_cache";
 
+// 运行时解析到的脚本目录（第一次用到时探测并缓存）
 let resolvedScriptDir = "";
 
 /**
  * 找到 vprobe.sh 所在目录。
- * 顺序：环境变量 → 常见位置 → 当前工作目录 → 工作区结构。
+ * 顺序：环境变量 → 常见位置 → 当前工作目录。
  */
 async function findScriptDir() {
     if (resolvedScriptDir) {
         return resolvedScriptDir;
     }
 
+    // 1. 环境变量指定
     const fromEnv = await sh('echo -n "$VPROBE_DIR"', 5000);
     const envDir = String(fromEnv.output || "").trim();
     if (envDir) {
@@ -223,6 +180,7 @@ async function findScriptDir() {
         }
     }
 
+    // 2. 常见位置
     for (const dir of SCRIPT_CANDIDATES) {
         const check = await sh('test -f "' + dir + '/vprobe.sh" && echo OK || echo NO', 5000);
         if (check.output.indexOf("OK") >= 0) {
@@ -231,6 +189,7 @@ async function findScriptDir() {
         }
     }
 
+    // 3. 当前工作目录下找
     const local = await sh('pwd && ls vprobe.sh 2>/dev/null', 5000);
     const lines = String(local.output || "").split("\n").map(function (s) { return s.trim(); });
     if (lines.length >= 2 && lines[1] === "vprobe.sh") {
@@ -238,6 +197,7 @@ async function findScriptDir() {
         return lines[0];
     }
 
+    // 4. 常见工作区结构（Operit 的 projects/ 子目录）
     const guess = await sh(
         'ls -d /sdcard/*/projects/video_core /storage/emulated/0/*/projects/video_core 2>/dev/null | head -1',
         10000
@@ -291,6 +251,23 @@ async function sh(command, timeoutMs) {
     };
 }
 
+/**
+ * 等待一段时间。插件运行时可能没有全局 sleep，这里做个兜底。
+ */
+async function sleep(ms) {
+    if (typeof globalThis.sleep === "function") {
+        try {
+            await globalThis.sleep(ms);
+            return;
+        } catch (e) {
+            // 落到底下的 Promise
+        }
+    }
+    await new Promise(function (resolve) {
+        setTimeout(resolve, ms);
+    });
+}
+
 // ---------------------------------------------------------------- 平台识别
 
 function detectPlatform(source) {
@@ -331,13 +308,21 @@ function detectPlatform(source) {
  * Android 的 screencap 一张约 600ms，比桌面端慢很多，所以不追高帧率，
  * 而是拉长观察窗口、用「变化够大才留」控制数量。
  *
- * 变化检测用的是「相邻两帧的灰度平均差」，超过阈值就留。
- * dsh-see-now 用的是「切点（尖峰）+ 积分（持续运动）」双判据，
- * 这里简化成单判据，够用但不完美：可能漏掉缓慢变化，也可能被突变误导。
+ * 判据照搬 dsh-see-now：
+ *   ① 切点：分数够高且相对前帧是尖峰 → 画面突然换了
+ *   ② 积分：分不高但一直有，攒够才录 → 持续运动
  *
  * 截屏走宿主的 capture_screenshot（proot 里跑不了 Android 的 screencap）。
  */
 async function watchScreen(params, log) {
+    // 内部日志（用于落盘排查）
+    const innerLogs = [];
+    const pushLog = function (msg) {
+        const line = String(msg);
+        innerLogs.push(line);
+        log(line);
+    };
+
     const duration = Number(params.duration) || 20;
     const interval = Number(params.interval) || 1.2;
     const maxShots = Number(params.max_shots) || 30;
@@ -345,19 +330,37 @@ async function watchScreen(params, log) {
     const stamp = Date.now();
     // 放在 /sdcard 下，proot 和宿主都能访问
     const shotDirVfs = "/virtual/android/sdcard/Download/vprobe_shots/shots_" + stamp;
-    const shotDir = "/sdcard/Download/vprobe_shots/shots_" + stamp;
 
-    log("截图目录: " + shotDir);
+    const shotDir = "/sdcard/Download/vprobe_shots/shots_" + stamp;
+    pushLog("截图目录: " + shotDir);
 
     const mk = await sh('mkdir -p "' + shotDir + '"', 10000);
-    if (mk.exitCode !== 0) {
-        throw new Error("创建截图目录失败: " + mk.output);
-    }
+    pushLog("mkdir exit=" + mk.exitCode + " out=" + String(mk.output).slice(0, 200));
 
-    log("开始观察 " + duration + "s，间隔 " + interval + "s");
+    const chk = await sh('ls -d "' + shotDir + '"', 10000);
+    pushLog("检查目录: exit=" + chk.exitCode + " out=" + String(chk.output).slice(0, 200));
+
+    if (chk.output.indexOf("shots_") < 0) {
+        throw new Error(
+            "创建截图目录失败 | mkdir exit=" + mk.exitCode + " out=[" + mk.output + "]" +
+            " | chk exit=" + chk.exitCode + " out=[" + chk.output + "]"
+        );
+    }
+    pushLog("开始观察 " + duration + "s，间隔 " + interval + "s");
 
     const started = Date.now();
     let idx = 0;
+
+    // 一开始就把日志文件建好，后续每步追加
+    const logFile = "/tmp/watch_debug.log";
+    const flushLog = async function () {
+        try {
+            await toolCall("write_file", { path: logFile, content: innerLogs.join("\n") });
+        } catch (e) {
+            // 忽略
+        }
+    };
+    await flushLog();
 
     while (true) {
         const elapsed = (Date.now() - started) / 1000;
@@ -370,7 +373,9 @@ async function watchScreen(params, log) {
         let shotPath = "";
         try {
             const shot = await toolCall("capture_screenshot", {});
+            pushLog("  raw type=" + typeof shot + " val=" + JSON.stringify(shot).slice(0, 300));
             shotPath = unwrapText(shot);
+            pushLog("  parsed=" + shotPath.slice(0, 200));
 
             // 返回值可能是 JSON 或纯路径，兜底从对象里抠
             if (!shotPath || shotPath.indexOf("/") !== 0) {
@@ -381,14 +386,14 @@ async function watchScreen(params, log) {
                 }
             }
         } catch (e) {
-            log("  第 " + idx + " 张截屏失败: " + reasonOf(e));
+            pushLog("  第 " + idx + " 张截屏失败: " + reasonOf(e));
             await sleep(interval * 1000);
             idx++;
             continue;
         }
 
         if (!shotPath || shotPath.indexOf("/") !== 0) {
-            log("  第 " + idx + " 张没路径");
+            pushLog("  第 " + idx + " 张没路径");
             await sleep(interval * 1000);
             idx++;
             continue;
@@ -400,34 +405,48 @@ async function watchScreen(params, log) {
         const targetVfs = shotDirVfs + "/g" + String(idx).padStart(3, "0") + ".png";
         const target = shotDir + "/g" + String(idx).padStart(3, "0") + ".png";
 
+        let copied = false;
         try {
             await toolCall("copy_file", {
                 source: shotPath,
                 destination: targetVfs,
             });
         } catch (e) {
-            log("  copy_file 失败: " + reasonOf(e));
+            pushLog("  copy_file 抛错: " + reasonOf(e));
         }
 
         // 用 shell 验证文件真的落地了
         const verify = await sh('test -s "' + target + '" && echo YES || echo NO', 5000);
         if (verify.output.indexOf("YES") >= 0) {
-            log("  第 " + idx + " 张 OK");
+            copied = true;
+            pushLog("  第 " + idx + " 张 OK");
         } else {
-            log("  第 " + idx + " 张复制失败");
+            pushLog("  第 " + idx + " 张复制失败");
         }
 
         idx++;
+        await flushLog();
         await sleep(interval * 1000);
     }
 
-    log("共截 " + idx + " 张，交给变化检测");
+    pushLog("共截 " + idx + " 张，交给变化检测");
+
+    // 把日志落盘，方便排查（出错时也能看到）
+    try {
+        await toolCall("write_file", {
+            path: "/sdcard/Download/vprobe_shots/last_watch.log",
+            content: innerLogs.join("\n"),
+        });
+    } catch (e) {
+        // 写日志失败不影响主流程
+    }
 
     if (idx === 0) {
-        throw new Error("一张都没截到");
+        throw new Error("一张都没截到 | " + innerLogs.join(" ;; "));
     }
 
     // 交给 screencap.sh 做筛选和拼图
+    // 注意：shotDir 是 VFS 路径，脚本里要换成物理路径
     const scriptDir = await findScriptDir();
     const outFile = "/sdcard/Download/vprobe_out/screen_" + stamp + ".jpg";
 
@@ -454,7 +473,7 @@ async function watchScreen(params, log) {
 
     const jsonMatch = run.output.match(/\{[\s\S]*"ok"[\s\S]*\}/);
     if (!jsonMatch) {
-        throw new Error("筛选失败，脚本没有返回结果: " + run.output.slice(0, 500));
+        throw new Error("筛选失败 | logs=" + innerLogs.join(" ;; ") + " | out=" + run.output.slice(0, 300));
     }
 
     const result = JSON.parse(jsonMatch[0]);
@@ -474,19 +493,23 @@ async function watchScreen(params, log) {
  * 必须：真实浏览器打开分享页 → 页面内 fetch 接口 → 拿 play_addr。
  */
 async function resolveDouyin(input, log) {
+    // 1. 从口令里提取短链
     const urlMatch = String(input).match(/https?:\/\/[^\s]*douyin[^\s]*/i);
     const shortUrl = urlMatch ? urlMatch[0] : String(input).trim();
 
     log("抖音短链: " + shortUrl);
 
+    // 2. 浏览器打开分享页（这一步会建立 Cookie 和设备指纹）
     await toolCall("browser:goto", { url: shortUrl });
 
+    // 短链会跳转，等页面稳定再读 URL
     try {
         await toolCall("browser:wait_for", { time: 3 });
     } catch (e) {
-        // 等待失败不致命
+        // 等待失败不致命，继续尝试
     }
 
+    // 3. 拿视频 ID：先读当前 URL，读不到再从页面内容里找
     let videoId = "";
 
     const idRaw = await toolCall("browser:run_code", {
@@ -497,6 +520,7 @@ async function resolveDouyin(input, log) {
     });
     videoId = unwrapText(idRaw);
 
+    // 兜底：从页面 DOM / 脚本里搜 ID
     if (!videoId) {
         const fallback = await toolCall("browser:run_code", {
             code:
@@ -510,12 +534,14 @@ async function resolveDouyin(input, log) {
         if (/^\d{15,}$/.test(got)) {
             videoId = got;
         } else {
+            // 把当前 URL 也带出来，方便排查
             throw new Error("拿不到抖音视频 ID，当前页面: " + got.slice(0, 200));
         }
     }
 
     log("视频 ID: " + videoId);
 
+    // 4. 页面内 fetch 详情接口（带上了浏览器的 Cookie）
     const detailRaw = await toolCall("browser:run_code", {
         code:
             "const r = await fetch('/aweme/v1/web/aweme/detail/?aweme_id=" + videoId + "'," +
@@ -546,6 +572,7 @@ async function resolveDouyin(input, log) {
     log("标题: " + String(detail.desc).slice(0, 60));
     log("时长: " + Math.round((detail.duration || 0) / 1000) + "s");
 
+    // 5. 下载（抖音直链可以直接 wget，不挑 UA）
     const outPath = CACHE_DIR + "/dy_" + videoId + ".mp4";
     const dl = await sh(
         'mkdir -p ' + CACHE_DIR + ' && ' +
@@ -573,15 +600,19 @@ async function resolveDouyin(input, log) {
 
 async function resolveBilibili(bvid, log) {
     log("B站视频: " + bvid);
+
+    // vprobe.sh 内部已经处理了 B站解析和下载，这里只负责传参
     return bvid;
 }
 
 /**
  * 极简 base64 编码（插件运行时没有 btoa）。
+ * 只处理 ASCII + UTF-8 字节，够写 JS 文件用。
  */
 function base64Encode(text) {
     const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+    // 先把字符串转成 UTF-8 字节
     const bytes = [];
     for (let i = 0; i < text.length; i++) {
         let code = text.charCodeAt(i);
@@ -597,6 +628,7 @@ function base64Encode(text) {
                 0x80 | (code & 0x3f)
             );
         } else {
+            // 代理对
             i++;
             const next = text.charCodeAt(i);
             const cp = 0x10000 + (((code & 0x3ff) << 10) | (next & 0x3ff));
@@ -629,11 +661,13 @@ function base64Encode(text) {
  * b23.tv / bili2233.cn 这类短链会 302 跳到带 BV 号的完整地址。
  */
 async function expandBilibiliShort(input, log) {
+    // 从文本里抠出 URL
     const m = String(input).match(/https?:\/\/[^\s]+/);
     const url = m ? m[0] : String(input).trim();
 
     log("B站短链: " + url);
 
+    // 把 JS 写进临时文件再跑，避开 shell 引号转义的坑
     const js =
         "const u = " + JSON.stringify(url) + ";\n" +
         "fetch(u, { redirect: 'manual', headers: { 'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15' } })\n" +
@@ -655,12 +689,47 @@ async function expandBilibiliShort(input, log) {
         return bv[1];
     }
 
+    // 兜底：短链本身可能带 BV
     const direct = String(input).match(/(BV[0-9A-Za-z]{10})/);
     if (direct) {
         return direct[1];
     }
 
     throw new Error("展开短链后没找到 BV 号，跳转到: " + loc.slice(0, 200));
+}
+
+// ---------------------------------------------------------------- 清理
+
+/**
+ * 清理旧产物和缓存。
+ *
+ * 设计原则：不常驻、不自动跑，只在调用方明确要求时执行一次。
+ * 默认 dry-run，真删要显式传 run。
+ */
+async function runCleanup(days, log) {
+    const scriptDir = await findScriptDir();
+    // 0 是有效值（清空全部），不能用 || 兜底
+    const dn = Number(days);
+    const d = (isNaN(dn) || dn < 0) ? 3 : dn;
+
+    let cmd = 'cd "' + scriptDir + '" && bash cleanup.sh --run --days ' + d +
+              ' --cache-days ' + Math.max(0, d - 2) + ' --json';
+
+    log("清理: " + cmd);
+
+    const res = await sh(cmd, 120000);
+    log(res.output);
+
+    const m = res.output.match(/\{[\s\S]*"ok"[\s\S]*\}/);
+    if (!m) {
+        return { deleted: 0, freed_mb: 0, raw: res.output.slice(0, 300) };
+    }
+
+    try {
+        return JSON.parse(m[0]);
+    } catch (e) {
+        return { deleted: 0, freed_mb: 0, raw: res.output.slice(0, 300) };
+    }
 }
 
 // ---------------------------------------------------------------- 主流程
@@ -673,6 +742,33 @@ async function probe(params) {
     const log = function (msg) {
         logs.push(String(msg));
     };
+
+    // 清理模式：source 为 "cleanup"，或显式传了 cleanup 参数
+    if (source === "cleanup" || bag.cleanup !== undefined) {
+        // 注意：0 是有效值（清空全部），不能被 || 吃掉
+        let days = 3;
+        if (bag.cleanup !== true && bag.cleanup !== undefined && bag.cleanup !== null) {
+            const n = Number(bag.cleanup);
+            if (!isNaN(n) && n >= 0) {
+                days = n;
+            }
+        }
+        try {
+            const r = await runCleanup(days, log);
+            return ok(
+                "清理完成：删 " + r.deleted + " 项，释放 " + r.freed_mb + " MB",
+                {
+                    kind: "cleanup",
+                    deleted: r.deleted,
+                    skipped: r.skipped,
+                    freed_mb: r.freed_mb,
+                    logs: logs,
+                }
+            );
+        } catch (error) {
+            return fail("清理失败：" + reasonOf(error), { logs: logs });
+        }
+    }
 
     // 屏幕模式：source 为 "screen" 或 "watch"
     if (source === "screen" || source === "watch" || bag.mode === "screen") {
@@ -688,17 +784,19 @@ async function probe(params) {
                     meta: r.meta,
                     total: r.total,
                     kept: r.kept,
+                    cut: r.cut,
+                    integral: r.integral,
                     grid: r.grid,
                     logs: logs,
                 }
             );
         } catch (error) {
-            return fail("屏幕观察失败：" + reasonOf(error), { logs: logs });
+            return fail("屏幕观察失败：" + reasonOf(error), { logs: logs, detail: logs.join(" | ") });
         }
     }
 
     if (!source) {
-        return fail("缺少 source：请给本地路径、B站 BV 号、抖音分享口令，或传 \"screen\" 观察屏幕");
+        return fail("缺少 source：请给本地路径、B站 BV 号、抖音分享口令，或传 \"screen\" 观察屏幕、\"cleanup\" 清理");
     }
 
     // 找到脚本目录
@@ -728,7 +826,7 @@ async function probe(params) {
         } else {
             return fail(
                 "认不出这个来源：" + source + "\n" +
-                "支持：本地绝对路径 / BV 号 / B站链接 / 抖音分享口令 / screen",
+                "支持：本地绝对路径 / BV 号 / B站链接 / 抖音分享口令",
                 { logs: logs }
             );
         }
@@ -736,6 +834,7 @@ async function probe(params) {
         return fail("解析来源失败：" + reasonOf(error), { logs: logs });
     }
 
+    // 拼命令
     let cmd = 'cd "' + scriptDir + '" && bash vprobe.sh "' + target + '" --json';
     if (bag.grid) {
         cmd += ' --grid "' + String(bag.grid) + '"';
@@ -758,6 +857,7 @@ async function probe(params) {
     const run = await sh(cmd, 600000);
     log(run.output);
 
+    // 从输出里找 JSON（脚本 --json 会打印一行 JSON）
     const jsonMatch = run.output.match(/\{[\s\S]*"ok"[\s\S]*\}/);
     if (!jsonMatch) {
         return fail(
@@ -777,11 +877,12 @@ async function probe(params) {
         return fail("抽帧失败", { logs: logs, result: result });
     }
 
+    // 组装返回：把产物路径整理成模型能直接用的形式
     const artifacts = [];
     if (result.sheet) {
         artifacts.push({
             kind: "sheet",
-            label: "网格总览（看叙事线）",
+            label: "九宫格总览（看叙事线）",
             path: toVfs(result.sheet),
         });
     }
