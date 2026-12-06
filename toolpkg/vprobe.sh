@@ -6,7 +6,7 @@
 # 不依赖任何平台，本地视频就能跑。平台接入是另一层的事。
 #
 # 输出四件套：
-#   sheet.jpg      网格拼图（总览，看叙事线）
+#   sheet.jpg      九宫格拼图（总览，看叙事线）
 #   subs.jpg       字幕条版（裁底部放大，读字用）
 #   frames/        原始单帧（原分辨率保留，要细节时调）
 #   stamps/        时间戳标注单帧（叠了 mm:ss，方便定位）
@@ -434,6 +434,7 @@ fi
 # ---------------------------------------------------------------- 抽帧
 
 # 先抽「候选帧」：数量是目标格数的 2 倍，给去重留出挑选余地。
+# 如果去重后不够，再降级用 1 倍重新走一遍。
 CANDIDATE_FACTOR="${CANDIDATE_FACTOR:-2}"
 CAND_N=$(( N * CANDIDATE_FACTOR ))
 if [ "$CAND_N" -gt 128 ]; then CAND_N=128; fi
@@ -627,6 +628,7 @@ if [ "$WANT_STAMPS" -eq 1 ]; then
             T=$(sed -n "$((IDX + 1))p" "$TIMES_FILE")
             STAMP=$(fmt_time "$(awk -v t="$T" 'BEGIN{printf "%d", t}')")
             # ffmpeg 的 filter 解析需要两个反斜杠：drawtext 层吃掉一个，filter 层吃掉一个。
+            # 这里生成 "00\\:01" 这样的形态（字面上是两个反斜杠）。
             STAMP_ESC=$(printf '%s' "$STAMP" | awk '{ gsub(/:/, "\\\\\\\\:"); print }')
             # 半透明黑底 + 白字，放左下角（右下常见水印位）
             ffmpeg -y -loglevel error -i "$TMP_DIR/$NAME.jpg" \
@@ -675,7 +677,7 @@ ffmpeg -y -loglevel error -i "$TMP_DIR/f%02d.jpg" \
     -frames:v 1 "$SHEET" 2>/dev/null || true
 
 if [ ! -f "$SHEET" ] || [ ! -s "$SHEET" ]; then
-    echo "拼图失败" >&2
+    echo "九宫格拼图失败" >&2
     rm -rf "$TMP_DIR"
     exit 5
 fi
