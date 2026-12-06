@@ -6,8 +6,8 @@
     "en": "Video Probe"
   },
   "description": {
-    "zh": "把视频拆成模型能看懂的画面：九宫格总览、字幕条、带时间码单帧、原分辨率帧。支持本地文件、B站链接、抖音分享口令。",
-    "en": "Turn a video into readable visual material: grid overview, subtitle strips, timecoded frames, full-resolution frames. Supports local files, Bilibili links, Douyin share text."
+    "zh": "把视频和屏幕拆成模型能看懂的画面：网格总览、字幕条、带时间码单帧、原分辨率帧。支持本地文件、B站链接、抖音分享口令、屏幕观察。",
+    "en": "Turn videos and screens into readable visual material: grid overview, subtitle strips, timecoded frames, full-resolution frames. Supports local files, Bilibili, Douyin, and screen watching."
   },
   "author": ["video-probe contributors"],
   "category": "Media",
@@ -15,15 +15,15 @@
     {
       "name": "probe",
       "description": {
-        "zh": "分析一个视频：抽帧、拼图、生成字幕条。返回产物路径，可直接用 read_file 读图。",
-        "en": "Analyze a video: extract frames, build grids, generate subtitle strips. Returns artifact paths usable with read_file."
+        "zh": "分析视频或屏幕：抽帧、拼图、生成字幕条。返回产物路径，可直接用 read_file 读图。",
+        "en": "Analyze video or screen: extract frames, build grids, generate subtitle strips. Returns artifact paths usable with read_file."
       },
       "parameters": [
         {
           "name": "source",
           "description": {
-            "zh": "视频来源：本地文件绝对路径、B站 BV 号/链接、抖音分享口令。",
-            "en": "Video source: local absolute path, Bilibili BV/link, or Douyin share text."
+            "zh": "来源：本地文件绝对路径、B站 BV 号/链接、抖音分享口令，或 \"screen\" 观察屏幕。",
+            "en": "Source: local absolute path, Bilibili BV/link, Douyin share text, or \"screen\" to watch the screen."
           },
           "type": "string",
           "required": true
@@ -71,6 +71,33 @@
             "en": "Set true to skip subtitle strips."
           },
           "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "duration",
+          "description": {
+            "zh": "屏幕模式：观察时长（秒），默认 20。",
+            "en": "Screen mode: observation duration in seconds, default 20."
+          },
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "interval",
+          "description": {
+            "zh": "屏幕模式：截屏间隔（秒），默认 1.2。",
+            "en": "Screen mode: capture interval in seconds, default 1.2."
+          },
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "threshold",
+          "description": {
+            "zh": "屏幕模式：变化分阈值（0-255），默认 12。越大越不敏感。",
+            "en": "Screen mode: change score threshold (0-255), default 12."
+          },
+          "type": "number",
           "required": false
         }
       ]
@@ -147,9 +174,26 @@ function unwrapText(raw) {
     return String(text).trim();
 }
 
+/**
+ * 等待一段时间。插件运行时可能没有全局 sleep，这里做个兜底。
+ */
+async function sleep(ms) {
+    if (typeof globalThis.sleep === "function") {
+        try {
+            await globalThis.sleep(ms);
+            return;
+        } catch (e) {
+            // 落到底下的 Promise
+        }
+    }
+    await new Promise(function (resolve) {
+        setTimeout(resolve, ms);
+    });
+}
+
 // ---------------------------------------------------------------- 环境
 
-// 脚本目录：优先用配置，其次在常见位置找。
+// 脚本目录：优先用环境变量，其次在常见位置找。
 // 不写死路径，别人把脚本放别处也能用。
 const SCRIPT_CANDIDATES = [
     "/sdcard/Download/video_core",
@@ -162,7 +206,7 @@ let resolvedScriptDir = "";
 
 /**
  * 找到 vprobe.sh 所在目录。
- * 顺序：环境变量 → 常见位置 → 当前工作目录。
+ * 顺序：环境变量 → 常见位置 → 当前工作目录 → 工作区结构。
  */
 async function findScriptDir() {
     if (resolvedScriptDir) {
@@ -194,6 +238,19 @@ async function findScriptDir() {
         return lines[0];
     }
 
+    const guess = await sh(
+        'ls -d /sdcard/*/projects/video_core /storage/emulated/0/*/projects/video_core 2>/dev/null | head -1',
+        10000
+    );
+    const hit = String(guess.output || "").trim();
+    if (hit && hit.indexOf("/") === 0) {
+        const check = await sh('test -f "' + hit + '/vprobe.sh" && echo OK || echo NO', 5000);
+        if (check.output.indexOf("OK") >= 0) {
+            resolvedScriptDir = hit;
+            return hit;
+        }
+    }
+
     throw new Error(
         "找不到 vprobe.sh。请把它放到以下任一位置：" + SCRIPT_CANDIDATES.join(" / ") +
         "，或设置环境变量 VPROBE_DIR 指向脚本目录。"
@@ -207,10 +264,16 @@ async function findScriptDir() {
  * 跑完即返回，不留后台进程。
  */
 async function sh(command, timeoutMs) {
-    const result = await toolCall("execute_hidden_terminal_command", {
-        command: command,
-        timeoutMs: timeoutMs || 300000,
-    });
+    let result;
+    try {
+        result = await toolCall("execute_hidden_terminal_command", {
+            command: command,
+            timeoutMs: timeoutMs || 300000,
+        });
+    } catch (e) {
+        // 命令非零退出时宿主会抛异常，这里当成"失败但有输出"处理
+        return { output: reasonOf(e), exitCode: 1, failed: true };
+    }
 
     let bag = result;
     if (bag && bag.data && typeof bag.data === "object") {
@@ -233,6 +296,7 @@ async function sh(command, timeoutMs) {
 function detectPlatform(source) {
     const text = String(source || "").trim();
 
+    // B站 BV 号
     if (/^BV[0-9A-Za-z]{10}$/.test(text)) {
         return { kind: "bilibili", bvid: text };
     }
@@ -241,19 +305,164 @@ function detectPlatform(source) {
         return { kind: "bilibili", bvid: bvMatch[1] };
     }
 
+    // B站短链（b23.tv / bili2233.cn 等）——需要先展开
     if (/b23\.tv|bili2233\.cn|bilibili\.com\/video/i.test(text)) {
         return { kind: "bilibili_short", raw: text };
     }
 
+    // 抖音
     if (/douyin\.com/i.test(text) || /v\.douyin/i.test(text)) {
         return { kind: "douyin", raw: text };
     }
 
+    // 本地文件
     if (text.indexOf("/") === 0) {
         return { kind: "local", path: text };
     }
 
     return { kind: "unknown", raw: text };
+}
+
+// ---------------------------------------------------------------- 屏幕观察
+
+/**
+ * 连续截屏 → 变化检测 → 拼成一张图。
+ *
+ * Android 的 screencap 一张约 600ms，比桌面端慢很多，所以不追高帧率，
+ * 而是拉长观察窗口、用「变化够大才留」控制数量。
+ *
+ * 变化检测用的是「相邻两帧的灰度平均差」，超过阈值就留。
+ * dsh-see-now 用的是「切点（尖峰）+ 积分（持续运动）」双判据，
+ * 这里简化成单判据，够用但不完美：可能漏掉缓慢变化，也可能被突变误导。
+ *
+ * 截屏走宿主的 capture_screenshot（proot 里跑不了 Android 的 screencap）。
+ */
+async function watchScreen(params, log) {
+    const duration = Number(params.duration) || 20;
+    const interval = Number(params.interval) || 1.2;
+    const maxShots = Number(params.max_shots) || 30;
+
+    const stamp = Date.now();
+    // 放在 /sdcard 下，proot 和宿主都能访问
+    const shotDirVfs = "/virtual/android/sdcard/Download/vprobe_shots/shots_" + stamp;
+    const shotDir = "/sdcard/Download/vprobe_shots/shots_" + stamp;
+
+    log("截图目录: " + shotDir);
+
+    const mk = await sh('mkdir -p "' + shotDir + '"', 10000);
+    if (mk.exitCode !== 0) {
+        throw new Error("创建截图目录失败: " + mk.output);
+    }
+
+    log("开始观察 " + duration + "s，间隔 " + interval + "s");
+
+    const started = Date.now();
+    let idx = 0;
+
+    while (true) {
+        const elapsed = (Date.now() - started) / 1000;
+        if (elapsed >= duration) break;
+        if (idx >= maxShots) {
+            log("达到最大张数 " + maxShots + "，提前结束");
+            break;
+        }
+
+        let shotPath = "";
+        try {
+            const shot = await toolCall("capture_screenshot", {});
+            shotPath = unwrapText(shot);
+
+            // 返回值可能是 JSON 或纯路径，兜底从对象里抠
+            if (!shotPath || shotPath.indexOf("/") !== 0) {
+                let bag = shot;
+                if (bag && bag.data && typeof bag.data === "object") bag = bag.data;
+                if (bag && typeof bag === "object") {
+                    shotPath = String(bag.file_path || bag.path || bag.value || "");
+                }
+            }
+        } catch (e) {
+            log("  第 " + idx + " 张截屏失败: " + reasonOf(e));
+            await sleep(interval * 1000);
+            idx++;
+            continue;
+        }
+
+        if (!shotPath || shotPath.indexOf("/") !== 0) {
+            log("  第 " + idx + " 张没路径");
+            await sleep(interval * 1000);
+            idx++;
+            continue;
+        }
+
+        // 复制到自己的目录（原文件会被宿主清理）
+        // 注意：capture_screenshot 返回的是 VFS 路径，proot 里看不到，
+        // 必须用 copy_file 工具复制，不能用 shell 的 cp。
+        const targetVfs = shotDirVfs + "/g" + String(idx).padStart(3, "0") + ".png";
+        const target = shotDir + "/g" + String(idx).padStart(3, "0") + ".png";
+
+        try {
+            await toolCall("copy_file", {
+                source: shotPath,
+                destination: targetVfs,
+            });
+        } catch (e) {
+            log("  copy_file 失败: " + reasonOf(e));
+        }
+
+        // 用 shell 验证文件真的落地了
+        const verify = await sh('test -s "' + target + '" && echo YES || echo NO', 5000);
+        if (verify.output.indexOf("YES") >= 0) {
+            log("  第 " + idx + " 张 OK");
+        } else {
+            log("  第 " + idx + " 张复制失败");
+        }
+
+        idx++;
+        await sleep(interval * 1000);
+    }
+
+    log("共截 " + idx + " 张，交给变化检测");
+
+    if (idx === 0) {
+        throw new Error("一张都没截到");
+    }
+
+    // 交给 screencap.sh 做筛选和拼图
+    const scriptDir = await findScriptDir();
+    const outFile = "/sdcard/Download/vprobe_out/screen_" + stamp + ".jpg";
+
+    let cmd =
+        'cd "' + scriptDir + '" && bash screencap.sh "' + shotDir + '"' +
+        ' --grid "' + (params.grid || "3x3") + '"' +
+        ' --out "' + outFile + '"' +
+        ' --json';
+
+    if (params.tile) {
+        cmd += ' --tile ' + Number(params.tile);
+    }
+    if (params.threshold) {
+        cmd += ' --threshold ' + Number(params.threshold);
+    }
+
+    log("执行: " + cmd);
+
+    const run = await sh(cmd, 180000);
+    log(run.output);
+
+    // 清理截图
+    await sh('rm -rf "' + shotDir + '"', 10000);
+
+    const jsonMatch = run.output.match(/\{[\s\S]*"ok"[\s\S]*\}/);
+    if (!jsonMatch) {
+        throw new Error("筛选失败，脚本没有返回结果: " + run.output.slice(0, 500));
+    }
+
+    const result = JSON.parse(jsonMatch[0]);
+    if (!result.ok) {
+        throw new Error("筛选失败");
+    }
+
+    return result;
 }
 
 // ---------------------------------------------------------------- 抖音解析
@@ -417,6 +626,7 @@ function base64Encode(text) {
 
 /**
  * 展开 B站短链，拿到 BV 号。
+ * b23.tv / bili2233.cn 这类短链会 302 跳到带 BV 号的完整地址。
  */
 async function expandBilibiliShort(input, log) {
     const m = String(input).match(/https?:\/\/[^\s]+/);
@@ -459,15 +669,39 @@ async function probe(params) {
     const bag = params || {};
     const source = String(bag.source || "").trim();
 
-    if (!source) {
-        return fail("缺少 source：请给本地路径、B站 BV 号或抖音分享口令");
-    }
-
     const logs = [];
     const log = function (msg) {
         logs.push(String(msg));
     };
 
+    // 屏幕模式：source 为 "screen" 或 "watch"
+    if (source === "screen" || source === "watch" || bag.mode === "screen") {
+        try {
+            const r = await watchScreen(bag, log);
+            return ok(
+                "屏幕观察完成：采 " + r.total + " 帧，留 " + r.kept + " 帧\n" +
+                "网格：" + r.grid + "\n" +
+                "输出：" + r.out,
+                {
+                    kind: "screen",
+                    out: toVfs(r.out),
+                    meta: r.meta,
+                    total: r.total,
+                    kept: r.kept,
+                    grid: r.grid,
+                    logs: logs,
+                }
+            );
+        } catch (error) {
+            return fail("屏幕观察失败：" + reasonOf(error), { logs: logs });
+        }
+    }
+
+    if (!source) {
+        return fail("缺少 source：请给本地路径、B站 BV 号、抖音分享口令，或传 \"screen\" 观察屏幕");
+    }
+
+    // 找到脚本目录
     let scriptDir;
     try {
         scriptDir = await findScriptDir();
@@ -494,7 +728,7 @@ async function probe(params) {
         } else {
             return fail(
                 "认不出这个来源：" + source + "\n" +
-                "支持：本地绝对路径 / BV 号 / B站链接 / 抖音分享口令",
+                "支持：本地绝对路径 / BV 号 / B站链接 / 抖音分享口令 / screen",
                 { logs: logs }
             );
         }
@@ -547,7 +781,7 @@ async function probe(params) {
     if (result.sheet) {
         artifacts.push({
             kind: "sheet",
-            label: "九宫格总览（看叙事线）",
+            label: "网格总览（看叙事线）",
             path: toVfs(result.sheet),
         });
     }
