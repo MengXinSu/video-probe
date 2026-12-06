@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "api_version": "2.0.0",
+  "toolpkg_id": "com.videoprobe.video_probe",
+  "version": "0.1.0",
+  "author": [
+    "video-probe contributors"
+  ],
+  "main": "dist/main.js",
+  "display_name": {
+    "zh": "视频理解",
+    "en": "Video Probe"
+  },
+  "description": {
+    "zh": "把视频拆成模型能看懂的画面：网格总览、字幕条、带时间码单帧、原分辨率帧。支持本地文件、B站链接、抖音分享口令。",
+    "en": "Turn a video into readable visual material: grid overview, subtitle strips, timecoded frames, full-resolution frames."
+  },
+  "enabled_by_default": true,
+  "subpackages": [
+    {
+      "id": "video_probe",
+      "entry": "packages/video_probe.js",
+      "enabled_by_default": true,
+      "display_name": {
+        "zh": "视频理解",
+        "en": "Video Probe"
+      },
+      "description": {
+        "zh": "probe 工具：抽帧、拼图、生成字幕条",
+        "en": "probe tool: extract frames, build grids, generate subtitle strips"
+      }
+    }
+  ],
+  "resources": []
+}
