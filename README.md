@@ -4,15 +4,19 @@
 ![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Operit2-green)
 ![Shell](https://img.shields.io/badge/shell-bash-lightgrey)
 
-把视频拆成模型能看懂的画面。
+把视频和屏幕拆成模型能看懂的画面。
 
 给一个视频链接或本地文件，输出网格总览、字幕条、带时间码单帧、原分辨率帧——都是能直接喂给多模态模型的图片。
 
-支持本地文件、B站、抖音。
+也能连续截屏、只保留变化大的帧，拼成一张图——让 AI 看到"刚才发生了什么"。
+
+支持本地文件、B站、抖音、屏幕。
 
 ---
 
 ## 它做什么
+
+### 视频模式
 
 ```
 输入：一个视频
@@ -32,6 +36,23 @@ dHash 去重（去掉重复画面，用省下的位置补抽别的时刻）
 | `subs.jpg` | 字幕条，裁底部放大，字小的时候读字用 |
 | `frames/` | 原分辨率单帧，要细节时调 |
 | `stamps/` | 带 `mm:ss` 时间码的单帧，方便定位 |
+
+### 屏幕模式
+
+```
+连续截屏（约 600ms/张）
+  ↓
+每张和前一帧比差异（64×36 灰度）
+  ↓
+超过阈值才留
+  ↓
+拼成一张图
+```
+
+静止的屏幕只留 1～2 帧，操作中会留更多。
+
+> 思路来自 [dsh-see-now](https://github.com/SAOS-3624/dsh-see-now)：先判断这一帧值不值得看，再决定传不传。
+> 桌面端能做到 12fps，Android 的 `screencap` 约 600ms/张（0.8fps），所以这里靠"拉长观察窗口"而不是"提高帧率"来覆盖时间。
 
 ---
 
@@ -64,12 +85,14 @@ apk add font-dejavu
 
 ### 1. 放脚本
 
-把 `toolpkg/vprobe.sh` 放到下面任一位置：
+把 `toolpkg/` 下的两个脚本都放到下面任一位置：
 
 ```
 /sdcard/Download/video_core/
 /sdcard/video_core/
 ```
+
+需要 `vprobe.sh`（视频模式）和 `screencap.sh`（屏幕模式）。
 
 或者放在任意目录，设置环境变量：
 
@@ -134,12 +157,28 @@ probe(source="BV1xxx", from="1:30", to="3:00")
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `source` | 必填 | 视频来源 |
+| `source` | 必填 | 视频来源，或 `"screen"` |
 | `grid` | `3x3` | 网格，最大 `8x8` = 64 格 |
 | `tile` | `720` | 单格宽度像素，240–1280 |
 | `from` | 无 | 起始时间，`90` / `1:30` / `1:02:03` |
 | `to` | 无 | 结束时间 |
 | `no_subs` | `false` | 不生成字幕条 |
+| `duration` | `20` | 屏幕模式：观察时长（秒） |
+| `interval` | `1.2` | 屏幕模式：截屏间隔（秒） |
+| `threshold` | `12` | 屏幕模式：变化分阈值（0-255），越大越不敏感 |
+
+### 屏幕模式用法
+
+```js
+// 观察屏幕 20 秒
+probe(source="screen", duration=20)
+
+// 观察 30 秒，1.5 秒截一张，输出 4x4 网格
+probe(source="screen", duration=30, interval=1.5, grid="4x4")
+
+// 只关心大变化（阈值调高）
+probe(source="screen", duration=60, threshold=25)
+```
 
 ### 输出位置
 
@@ -182,6 +221,12 @@ DEDUP=0             关掉去重
 DUP_THRESHOLD=15    去重阈值（越大越激进，默认 10）
 ```
 
+屏幕模式单独用：
+
+```bash
+bash screencap.sh /path/to/screenshots --grid 3x3 --threshold 20
+```
+
 ---
 
 ## 选帧算法
@@ -220,6 +265,10 @@ ffmpeg -i frame.jpg -vf "scale=9:8,format=gray" -f rawvideo - | od -An -tu1
 # 72 字节 → 每行比较相邻像素 → 64 位指纹
 ```
 
+### 网格自适应
+
+帧数除不尽原网格时，自动挑一个能整除的列数（8 帧 → 4×2，比 3×3 好）；实在除不开就把最后一帧重复填满。避免右下留黑块让模型误判。
+
 ---
 
 ## 平台接入
@@ -252,6 +301,12 @@ Blocked by ArgusSecurityPlugin Uifid Not Found
 
 短链跳转要等 3 秒左右；读不到 URL 时从 DOM 里搜 `/video/(\d{15,})` 兜底。
 
+### 屏幕
+
+截屏走宿主的 `capture_screenshot` 工具（proot 里跑不了 Android 的 `screencap`，动态链接器不兼容）。
+
+> `copy_file` 只认 VFS 路径，`/virtual/android/sdcard/...` 对应 proot 的 `/sdcard/...`。插件里要同时维护两套路径。
+
 ---
 
 ## 已知问题
@@ -263,10 +318,14 @@ Blocked by ArgusSecurityPlugin Uifid Not Found
 | `apk add font-dejavu` 卡住 | 下载完不解压，占锁 | 杀掉 apk 进程、删 `/lib/apk/db/lock`，改用系统字体 |
 | wget 截断 | 视频后半段抽帧全失败 | 用 `Content-Length` 校验，不够就重下（最多 3 次） |
 | 重复画面占位 | 网格里多格是同一张幻灯片 | 已用 dHash 去重，阈值可调 |
+| `copy_file` 报 Permission denied | 目标路径不是 VFS 格式 | 用 `/virtual/android/sdcard/...`，不能用 `/tmp` |
+| 同名包导入不覆盖 | 报「已存在」但 enable 又说找不到 | 要同时改 `toolpkg_id`、子包 `id`、入口文件名 |
 
 ---
 
 ## 实测数据
+
+### 视频模式
 
 | 视频 | 时长 | 网格 | 变化点 | 吸附 | 帧数 |
 |---|---|---|---|---|---|
@@ -276,6 +335,14 @@ Blocked by ArgusSecurityPlugin Uifid Not Found
 | 抖音 短片 | 43s | 4x4 | 16 | 10/16 | 16 |
 
 **4×4 网格 + 720px 单格，字幕已经能直接读清**，`subs.jpg` 是字更小时的备选。
+
+### 屏幕模式
+
+| 场景 | 采帧 | 留帧 |
+|---|---|---|
+| 静止锁屏（6s） | 4 | 2 |
+
+Android 的 `screencap` 约 600ms/张，所以采样率上限约 0.8fps。
 
 ---
 
@@ -290,7 +357,8 @@ Blocked by ArgusSecurityPlugin Uifid Not Found
 │   ├── main.js            插件入口
 │   └── video_probe.js     插件逻辑
 └── toolpkg/
-    └── vprobe.sh          核心脚本
+    ├── vprobe.sh          视频抽帧核心
+    └── screencap.sh       屏幕筛选拼图
 ```
 
 ---
@@ -302,6 +370,7 @@ Blocked by ArgusSecurityPlugin Uifid Not Found
 - [dsh-media-caption](https://github.com/CleranceWang/dsh-media-caption) — 「只交素材，不做判断」的设计哲学、队列幂等
 - [dsh-bilibili](https://github.com/CZX2244/dsh-bilibili) — 两段式工作流、清晰帧优选
 - [dsh-bili-whale](https://github.com/Alterssss/dsh-bili-whale) — 参数化网格、SUBS 字幕条、分段直取
+- [dsh-see-now](https://github.com/SAOS-3624/dsh-see-now) — 屏幕模式的核心思路：先判断值不值得看，再决定传不传
 
 ---
 
