@@ -1,0 +1,52 @@
+# 构建产物
+dist/
+packages/
+*.toolpkg
+
+# 抽帧输出
+video_out/
+vprobe_out/
+*.jpg
+*.jpeg
+*.png
+
+# 媒体文件
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.avi
+*.flv
+*.ts
+*.m4v
+*.mp3
+*.wav
+*.m4a
+*.flac
+*.aac
+*.ogg
+*.opus
+
+# 临时文件
+*.tmp
+*.log
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# 编辑器
+.idea/
+.vscode/
+*.iml
+
+# 依赖
+node_modules/
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# 环境变量
+.env
+.env.local
