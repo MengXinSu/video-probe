@@ -12,7 +12,7 @@
 #   stamps/        时间戳标注单帧（叠了 mm:ss，方便定位）
 #
 # 用法：
-#   ./vprobe.sh <视频路径|B站链接|BV号> [选项]
+#   ./vprobe.sh <视频路径> [选项]
 #
 # 选项：
 #   --grid 3x3        网格，默认 3x3，最大 8x8=64 格
@@ -28,12 +28,7 @@
 #   --quality 2       JPEG 质量，默认 2（1-31，越小越好）
 #   --json            输出 JSON 结果（给程序调用）
 #
-# 环境变量：
-#   DEDUP=0           关掉去重
-#   DUP_THRESHOLD=15  去重阈值（越大越激进，默认 10）
-#   VPROBE_CACHE      下载缓存目录，默认 /tmp/vprobe_cache
-#
-# 依赖：ffmpeg / ffprobe / node（proot Alpine: apk add ffmpeg nodejs）
+# 依赖：ffmpeg / ffprobe（proot Alpine: apk add ffmpeg font-dejavu）
 # ============================================================================
 
 set -euo pipefail
@@ -318,6 +313,23 @@ if [ -z "$OUT_DIR" ]; then
     BASE="${BASE%.*}"
     OUT_DIR="/sdcard/Download/vprobe_out/${BASE}_${COLS}x${ROWS}"
 fi
+
+# 输出目录必须落在 /sdcard 下，防止写到系统目录
+case "$OUT_DIR" in
+    /sdcard/*) ;;
+    *)
+        echo "输出目录必须在 /sdcard 下：$OUT_DIR" >&2
+        exit 2
+        ;;
+esac
+
+# 拒绝 .. 路径穿越
+case "$OUT_DIR" in
+    *..*)
+        echo "输出目录不能包含 ..：$OUT_DIR" >&2
+        exit 2
+        ;;
+esac
 
 FRAMES_DIR="$OUT_DIR/frames"
 STAMPS_DIR="$OUT_DIR/stamps"
@@ -613,7 +625,7 @@ FRAME_COUNT=$(wc -l < "$FRAME_LIST" | tr -d ' ')
 # ---------------------------------------------------------------- 时间戳标注
 
 if [ "$WANT_STAMPS" -eq 1 ]; then
-    FONT=$(find /usr/share/fonts -name 'DejaVuSans-Bold.ttf' 2>/dev/null | head -1)
+    FONT=$(find /usr/share/fonts -name 'DejaVuSans-Bold.ttf' 2>/dev/null | head -1 || true)
     if [ -z "$FONT" ]; then
         # 优先找中文字体（系统里没有 DejaVu 时用这个）
         FONT=$(find /usr/share/fonts -name 'cjk.ttf' 2>/dev/null | head -1)

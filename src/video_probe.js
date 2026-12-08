@@ -8,23 +8,23 @@
   "tools": [
     {
       "name": "probe",
-      "description": "分析一个视频：抽帧、拼图、生成字幕条。返回产物路径，可直接用 read_file 读图。",
+      "description": "把视频拆成模型能看懂的画面。\n\n【source 支持四种】\n• 本地文件：/sdcard/xxx.mp4 绝对路径\n• B站 BV 号：BV1xx411c7mD（11 位，别手打，容易错）\n• B站链接：https://b23.tv/xxx 或 https://www.bilibili.com/video/BVxxx\n• 抖音：分享口令整段粘贴\n\n【特殊 source】\n• screen：观察当前屏幕 N 秒\n• cleanup：清理旧产物（配合 cleanup 参数）\n\n【产物】返回 artifacts 数组，每项 path/dir 已是 VFS 路径，直接传给 read_file 读图。\n\n【提示】B站短链会自动展开成真 BV 号；如果传 BV 号后报「视频不存在」，说明号错了，改用原始链接。",
       "parameters": [
         {
           "name": "source",
-          "description": "视频来源：本地文件绝对路径、B站 BV 号/链接、抖音分享口令。",
+          "description": "视频来源。推荐直接粘原始链接或分享口令，不要手打 BV 号。特殊值：screen（观察屏幕）、cleanup（清理）。",
           "type": "string",
           "required": true
         },
         {
           "name": "grid",
-          "description": "网格，默认 3x3。最大 8x8=64 格。",
+          "description": "网格，默认 3x3。短视频用 2x2~3x3，长视频用 4x4。最大 8x8=64。",
           "type": "string",
           "required": false
         },
         {
           "name": "tile",
-          "description": "单格宽度像素，默认 720，范围 240-1280。",
+          "description": "单格宽度像素，默认 720。字多看不清就加到 960~1280。",
           "type": "number",
           "required": false
         },
@@ -199,7 +199,7 @@ async function findScriptDir() {
 
     // 4. 常见工作区结构（Operit 的 projects/ 子目录）
     const guess = await sh(
-        'ls -d /sdcard/*/projects/video_core /storage/emulated/0/*/projects/video_core 2>/dev/null | head -1',
+        'ls -d /sdcard/*/*/projects/video_core /sdcard/*/projects/video_core /storage/emulated/0/*/*/projects/video_core /storage/emulated/0/*/projects/video_core 2>/dev/null | head -1',
         10000
     );
     const hit = String(guess.output || "").trim();
@@ -292,8 +292,11 @@ function detectPlatform(source) {
         return { kind: "douyin", raw: text };
     }
 
-    // 本地文件
+    // 本地文件：拒绝含 shell 元字符的路径（防注入）
     if (text.indexOf("/") === 0) {
+        if (/[`$;|&<>(){}\[\]!*?~#\n\r]/.test(text)) {
+            return { kind: "unsafe_path", raw: text };
+        }
         return { kind: "local", path: text };
     }
 
@@ -451,16 +454,23 @@ async function watchScreen(params, log) {
     const outFile = "/sdcard/Download/vprobe_out/screen_" + stamp + ".jpg";
 
     let cmd =
-        'cd "' + scriptDir + '" && bash screencap.sh "' + shotDir + '"' +
-        ' --grid "' + (params.grid || "3x3") + '"' +
-        ' --out "' + outFile + '"' +
+        'cd ' + shellQuote(scriptDir) +
+        ' && bash screencap.sh ' + shellQuote(shotDir) +
+        ' --grid ' + shellQuote(safeGrid(params.grid, "3x3")) +
+        ' --out ' + shellQuote(outFile) +
         ' --json';
 
-    if (params.tile) {
-        cmd += ' --tile ' + Number(params.tile);
+    if (params.tile !== undefined && params.tile !== null && params.tile !== "") {
+        const tileArg = safeNumber(params.tile, null);
+        if (tileArg !== null) {
+            cmd += ' --tile ' + Math.round(tileArg);
+        }
     }
-    if (params.threshold) {
-        cmd += ' --threshold ' + Number(params.threshold);
+    if (params.threshold !== undefined && params.threshold !== null && params.threshold !== "") {
+        const thArg = safeNumber(params.threshold, null);
+        if (thArg !== null) {
+            cmd += ' --threshold ' + Math.round(thArg);
+        }
     }
 
     log("执行: " + cmd);
@@ -469,7 +479,7 @@ async function watchScreen(params, log) {
     log(run.output);
 
     // 清理截图
-    await sh('rm -rf "' + shotDir + '"', 10000);
+    await sh('rm -rf ' + shellQuote(shotDir), 10000);
 
     const jsonMatch = run.output.match(/\{[\s\S]*"ok"[\s\S]*\}/);
     if (!jsonMatch) {
@@ -823,6 +833,12 @@ async function probe(params) {
             target = await resolveBilibili(bvid, log);
         } else if (platform.kind === "douyin") {
             target = await resolveDouyin(platform.raw, log);
+        } else if (platform.kind === "unsafe_path") {
+            return fail(
+                "路径里含有不安全字符（如 ; $ ` | & 等），已拒绝执行。\n" +
+                "如果文件确实存在，请先把它移到只含普通字符的目录再试。",
+                { logs: logs }
+            );
         } else {
             return fail(
                 "认不出这个来源：" + source + "\n" +
@@ -834,47 +850,111 @@ async function probe(params) {
         return fail("解析来源失败：" + reasonOf(error), { logs: logs });
     }
 
-    // 拼命令
-    let cmd = 'cd "' + scriptDir + '" && bash vprobe.sh "' + target + '" --json';
-    if (bag.grid) {
-        cmd += ' --grid "' + String(bag.grid) + '"';
+    // 拼命令 —— 所有用户输入一律走 shellQuote / safeXxx，杜绝注入
+    let cmd = 'cd ' + shellQuote(scriptDir) +
+              ' && bash vprobe.sh ' + shellQuote(target) + ' --json';
+
+    const gridArg = safeGrid(bag.grid, null);
+    if (gridArg) {
+        cmd += ' --grid ' + shellQuote(gridArg);
     }
-    if (bag.tile) {
-        cmd += ' --tile ' + Number(bag.tile);
+
+    if (bag.tile !== undefined && bag.tile !== null && bag.tile !== "") {
+        const tileArg = safeNumber(bag.tile, null);
+        if (tileArg !== null) {
+            cmd += ' --tile ' + Math.round(tileArg);
+        }
     }
-    if (bag.from) {
-        cmd += ' --from "' + String(bag.from) + '"';
+
+    const fromArg = safeTime(bag.from);
+    if (fromArg) {
+        cmd += ' --from ' + shellQuote(fromArg);
     }
-    if (bag.to) {
-        cmd += ' --to "' + String(bag.to) + '"';
+
+    const toArg = safeTime(bag.to);
+    if (toArg) {
+        cmd += ' --to ' + shellQuote(toArg);
     }
+
     if (bag.no_subs === true) {
         cmd += ' --no-subs';
     }
 
+    // 宿主在命令非零退出时会抛异常并把输出吞掉，
+    // 所以这里把 stderr 并进 stdout，末尾补退出码，让整条命令恒为 0。
+    // 注意：不能用 ( ) 或 { } 包装 —— 宿主会把包装脚本本身回显进输出。
+    const wrapped = cmd + ' 2>&1; echo "__VPROBE_EXIT__=$?"';
     log("执行: " + cmd);
 
-    const run = await sh(cmd, 600000);
+    const run = await sh(wrapped, 600000);
     log(run.output);
 
+    // 拆出退出码，剩下的才是脚本真实输出
+    const parsed = splitExitCode(run.output);
+    const scriptOut = parsed.body;
+    const scriptExit = parsed.exitCode;
+
     // 从输出里找 JSON（脚本 --json 会打印一行 JSON）
-    const jsonMatch = run.output.match(/\{[\s\S]*"ok"[\s\S]*\}/);
+    const jsonMatch = scriptOut.match(/\{[\s\S]*"ok"[\s\S]*\}/);
+
     if (!jsonMatch) {
-        return fail(
-            "抽帧失败，脚本没有返回结果",
-            { logs: logs, raw: run.output.slice(0, 2000) }
-        );
+        // ---- 关键改造：没有 JSON 时，把脚本的真实报错挖出来 ----
+        const stderrText = extractErrorText(scriptOut);
+
+        // 常见失败原因 → 给可操作的下一步
+        let hint = "";
+        if (/拿不到视频信息|API -\d+/.test(stderrText)) {
+            hint = "\n\n→ B站说这个视频不存在。可能是：\n" +
+                   "  · BV 号打错了（手打容易错一位）\n" +
+                   "  · 视频已删除或仅UP主可见\n" +
+                   "  建议直接把原始链接或分享口令整段粘过来，别手打 BV 号。";
+        } else if (/文件不存在|No such file/.test(stderrText)) {
+            hint = "\n\n→ 本地文件路径不对。请确认文件真实存在，路径以 /sdcard/ 开头。";
+        } else if (/没有视频轨/.test(stderrText)) {
+            hint = "\n\n→ 这个文件没有视频轨（纯音频），没法抽帧。";
+        } else if (/一帧都没抽到/.test(stderrText)) {
+            hint = "\n\n→ 视频解码失败，可能文件损坏或格式不支持。";
+        } else if (/ffmpeg|ffprobe/.test(stderrText) && /not found|No such/.test(stderrText)) {
+            hint = "\n\n→ 环境里缺 ffmpeg。跑一次环境恢复：\n" +
+                   "  apk add ffmpeg";
+        } else if (/找不到 vprobe.sh/.test(stderrText)) {
+            hint = "\n\n→ 找不到抽帧脚本。请把它放到 /sdcard/Download/video_core/，" +
+                   "或用环境变量 VPROBE_DIR 指向脚本目录。";
+        } else if (!stderrText) {
+            hint = "\n\n→ 脚本没有任何输出就退出了。可能是环境问题，试试：\n" +
+                   "  apk add ffmpeg";
+        }
+
+        let headline;
+        if (stderrText) {
+            headline = "抽帧失败：" + firstMeaningfulLine(stderrText);
+        } else if (scriptExit !== 0) {
+            headline = "抽帧失败：脚本退出码 " + scriptExit + "，但没有任何输出";
+        } else {
+            headline = "抽帧失败：脚本跑完了但没返回结果";
+        }
+
+        return fail(headline + hint, {
+            logs: logs,
+            exit_code: scriptExit,
+            stderr: stderrText.slice(0, 1500),
+            raw: scriptOut.slice(0, 1500),
+        });
     }
 
     let result;
     try {
         result = JSON.parse(jsonMatch[0]);
     } catch (e) {
-        return fail("结果解析失败：" + reasonOf(e), { logs: logs });
+        return fail("结果解析失败：" + reasonOf(e), {
+            logs: logs,
+            matched: jsonMatch[0].slice(0, 300),
+            body: scriptOut.slice(0, 800),
+        });
     }
 
     if (!result.ok) {
-        return fail("抽帧失败", { logs: logs, result: result });
+        return fail("抽帧失败：" + (result.error || "脚本报告失败"), { logs: logs, result: result });
     }
 
     // 组装返回：把产物路径整理成模型能直接用的形式
@@ -884,6 +964,7 @@ async function probe(params) {
             kind: "sheet",
             label: "九宫格总览（看叙事线）",
             path: toVfs(result.sheet),
+            shell_path: result.sheet,
         });
     }
     if (result.subs) {
@@ -891,6 +972,7 @@ async function probe(params) {
             kind: "subs",
             label: "字幕条（读字用，裁底部放大）",
             path: toVfs(result.subs),
+            shell_path: result.subs,
         });
     }
     if (result.stamps_dir) {
@@ -898,6 +980,7 @@ async function probe(params) {
             kind: "stamps",
             label: "带时间码的单帧（" + result.frames + " 张）",
             dir: toVfs(result.stamps_dir),
+            shell_dir: result.stamps_dir,
         });
     }
     if (result.frames_dir) {
@@ -905,24 +988,140 @@ async function probe(params) {
             kind: "frames",
             label: "原分辨率单帧（" + result.frames + " 张）",
             dir: toVfs(result.frames_dir),
+            shell_dir: result.frames_dir,
         });
+    }
+
+    // 给模型的下一步建议
+    const tips = [];
+    if (result.frames > 0) {
+        tips.push("先读 sheet（九宫格总览）建立整体印象");
+    }
+    if (result.subs) {
+        tips.push("画面里的字看不清时读 subs（字幕条，底部裁切放大）");
+    }
+    if (result.frames_dir) {
+        tips.push("需要细节时读 frames/ 下的单帧（原分辨率）");
     }
 
     const summary =
         "视频已拆解：" + result.frames + " 帧 / " + result.grid + " 网格\n" +
+        "时长：" + result.duration + " 秒\n" +
         "取帧方式：" + result.how + "\n" +
-        "产物在：" + result.out_dir;
+        "产物目录：" + result.out_dir + "\n" +
+        "\n下一步：" + tips.join("；");
 
     return ok(summary, {
+        // 路径双写：shellPath 给终端用，vfsPath 给文件工具用
         video: result.video,
+        video_vfs: toVfs(result.video),
         duration: result.duration,
         frames: result.frames,
         grid: result.grid,
         how: result.how,
         out_dir: result.out_dir,
+        out_dir_vfs: toVfs(result.out_dir),
         artifacts: artifacts,
+        tips: tips,
         logs: logs,
     });
+}
+
+
+// ---------------------------------------------------------------- 命令安全
+
+/**
+ * 把任意字符串安全地放进 shell 的单引号里。
+ * 规则：内部的 ' 变成 '\'' （结束单引号、转义单引号、重新开始单引号）
+ */
+function shellQuote(value) {
+    const s = String(value === undefined || value === null ? "" : value);
+    return "'" + s.replace(/'/g, "'\\''") + "'";
+}
+
+/**
+ * 只允许安全字符的数值参数。
+ * 非法值直接返回 fallback，绝不透传。
+ */
+function safeNumber(value, fallback) {
+    const n = Number(value);
+    if (!isFinite(n) || isNaN(n)) return fallback;
+    return n;
+}
+
+/**
+ * 网格参数校验：只允许 NxM 形式，N/M 是 1-8 的整数。
+ */
+function safeGrid(value, fallback) {
+    const s = String(value === undefined || value === null ? "" : value).trim();
+    if (!/^[1-8]x[1-8]$/.test(s)) return fallback;
+    return s;
+}
+
+/**
+ * 时间参数校验：只允许 90 / 1:30 / 1:02:03 这类。
+ */
+function safeTime(value) {
+    const s = String(value === undefined || value === null ? "" : value).trim();
+    if (!s) return null;
+    if (!/^[0-9]+(:[0-9]{1,2}){0,2}$/.test(s)) return null;
+    return s;
+}
+
+// ---------------------------------------------------------------- 退出码拆分
+
+/**
+ * 拆出命令末尾的 __VPROBE_EXIT__=N，返回 { body, exitCode }。
+ * body 是脚本真实输出（stdout + stderr 合并后的）。
+ */
+function splitExitCode(output) {
+    const text = String(output || "");
+    const m = text.match(/__VPROBE_EXIT__=(\d+)\s*$/);
+    if (!m) {
+        return { body: text, exitCode: 0 };
+    }
+    return {
+        body: text.slice(0, m.index).replace(/\s+$/, ""),
+        exitCode: parseInt(m[1], 10),
+    };
+}
+
+// ---------------------------------------------------------------- 错误提取
+
+/**
+ * 从脚本输出里挖出有意义的错误行。
+ * 脚本的报错都走 stderr，但宿主可能把它并进 output，也可能丢掉。
+ */
+function extractErrorText(output) {
+    const text = String(output || "");
+    if (!text.trim()) return "";
+
+    // 去掉 JSON 片段，剩下的就是人话
+    const withoutJson = text.replace(/\{[\s\S]*?\}/g, "");
+
+    const lines = withoutJson.split("\n")
+        .map(function (l) { return l.trim(); })
+        .filter(function (l) { return l.length > 0; })
+        .filter(function (l) { return !/^\+/.test(l); });  // 去掉 bash -x 的 + 行
+
+    return lines.join("\n");
+}
+
+/**
+ * 取第一行有意义的错误，用来做标题。
+ */
+function firstMeaningfulLine(text) {
+    const lines = String(text || "").split("\n")
+        .map(function (l) { return l.trim(); })
+        .filter(function (l) { return l.length > 0; });
+    if (lines.length === 0) return "";
+    // 优先挑带错误关键词的
+    for (let i = 0; i < lines.length; i++) {
+        if (/失败|错误|不存在|拿不到|找不到|无法|not found|error/i.test(lines[i])) {
+            return lines[i];
+        }
+    }
+    return lines[0];
 }
 
 // ---------------------------------------------------------------- 路径映射

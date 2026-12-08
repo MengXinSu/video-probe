@@ -63,6 +63,22 @@ N=$(( COLS * ROWS ))
 if [ -z "$OUT_FILE" ]; then
     OUT_FILE="/sdcard/Download/vprobe_out/screen_$(date +%s).jpg"
 fi
+
+# 输出文件必须落在 /sdcard 下
+case "$OUT_FILE" in
+    /sdcard/*) ;;
+    *)
+        echo "输出文件必须在 /sdcard 下：$OUT_FILE" >&2
+        exit 2
+        ;;
+esac
+case "$OUT_FILE" in
+    *..*)
+        echo "输出路径不能包含 ..：$OUT_FILE" >&2
+        exit 2
+        ;;
+esac
+
 mkdir -p "$(dirname "$OUT_FILE")"
 
 TMP_DIR="$(dirname "$OUT_FILE")/.screen_tmp"
