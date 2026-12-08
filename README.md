@@ -1,272 +1,74 @@
-# video-probe
+# 视频理解插件 video_probe
 
-![License](https://img.shields.io/badge/license-MIT-blue)
-![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Operit2-green)
-![Shell](https://img.shields.io/badge/shell-bash-lightgrey)
-
-把视频和屏幕拆成模型能看懂的画面。
-
-给一个视频链接或本地文件，输出网格总览、字幕条、带时间码单帧、原分辨率帧——都是能直接喂给多模态模型的图片。
-
-也能连续截屏、只保留变化大的帧，拼成一张图——让 AI 看到"刚才发生了什么"。
-
-支持本地文件、B站、抖音、屏幕。
+> 从「调研」一路干到「能用的插件」。
+> 最后更新：2026-12-06
 
 ---
 
-## 它做什么
+## 是什么
 
-### 视频模式
-
-```
-输入：一个视频
-  ↓
-ffmpeg 抽帧（等间隔骨架 + 吸附画面变化点）
-  ↓
-dHash 去重（去掉重复画面，用省下的位置补抽别的时刻）
-  ↓
-输出四类图片
-```
-
-**四种产物：**
-
-| 文件 | 用途 |
-|---|---|
-| `sheet.jpg` | 网格总览，看整体叙事线 |
-| `subs.jpg` | 字幕条，裁底部放大，字小的时候读字用 |
-| `frames/` | 原分辨率单帧，要细节时调 |
-| `stamps/` | 带 `mm:ss` 时间码的单帧，方便定位 |
-
-### 屏幕模式
-
-```
-连续截屏（约 600ms/张）
-  ↓
-每张和前一帧比差异（64×36 灰度）
-  ↓
-超过阈值才留
-  ↓
-拼成一张图
-```
-
-静止的屏幕只留 1～2 帧，操作中会留更多。
-
-> 思路来自 [dsh-see-now](https://github.com/SAOS-3624/dsh-see-now)：先判断这一帧值不值得看，再决定传不传。
-> 桌面端能做到 12fps，Android 的 `screencap` 约 600ms/张（0.8fps），所以这里靠"拉长观察窗口"而不是"提高帧率"来覆盖时间。
-
----
-
-## 环境要求
-
-**Android + Operit2**（这个工具跑在 Operit 的 ToolPkg 运行时里）
-
-**proot Alpine 环境需要 ffmpeg：**
-
-```bash
-apk add ffmpeg
-```
-
-**字体（时间码标注用）：**
-
-```bash
-# 方式一：从系统复制（推荐，支持中文）
-mkdir -p /usr/share/fonts/local
-cp /system/fonts/DroidSansFallbackBBK.ttf /usr/share/fonts/local/cjk.ttf
-
-# 方式二：装 DejaVu（apk 可能卡住，见下方「已知问题」）
-apk add font-dejavu
-```
-
-> `apk add font-dejavu` 有时会下载完不解压、进程挂住占锁。遇到这种情况杀掉 apk 进程、删掉 `/lib/apk/db/lock`，改用方式一。
-
----
-
-## 安装
-
-### 1. 放脚本
-
-把 `toolpkg/` 下的脚本放到下面任一位置：
-
-```
-/sdcard/Download/video_core/
-/sdcard/video_core/
-```
-
-需要三个脚本：`vprobe.sh`（视频）、`screencap.sh`（屏幕）、`cleanup.sh`（清理）。
-
-或者放在任意目录，设置环境变量：
-
-```bash
-export VPROBE_DIR=/your/path/to/video_core
-```
-
-### 2. 装插件
-
-把 `src/` 打成 toolpkg：
-
-```bash
-cd src
-mkdir -p dist packages
-cp main.js dist/main.js
-cp video_probe.js packages/video_probe.js
-
-python3 -c "
-import zipfile
-z = zipfile.ZipFile('video_probe.toolpkg', 'w', zipfile.ZIP_DEFLATED)
-for f in ['manifest.json', 'dist/main.js', 'packages/video_probe.js']:
-    z.write(f, f)
-z.close()
-"
-```
-
-然后在 Operit 里导入：
-
-```
-package import /sdcard/Download/video_probe.toolpkg
-package enable com.videoprobe.video_probe
-package enable video_probe
-```
-
-> 容器和子包默认都是 disabled，要分别 enable 两次。
-
----
-
-## 用法
+给一个视频，吐出能让模型看懂的画面。四个入口，四种产物。
 
 ```js
-// B站 BV 号
-probe(source="BV1PHCTzWEmJ")
-
-// B站短链（自动展开）
-probe(source="https://b23.tv/xxxxx")
-
-// 抖音分享口令（整段粘进来）
-probe(source="5.89 复制打开抖音... https://v.douyin.com/xxx/")
-
-// 本地文件
-probe(source="/sdcard/DCIM/Camera/xxx.mp4")
-
-// 想看得更细
-probe(source="BV1xxx", grid="4x4")
-
-// 只看中间一段
-probe(source="BV1xxx", from="1:30", to="3:00")
+probe(source="BV1xx411c7mD")                    // B站 BV 号
+probe(source="https://b23.tv/xxxxxxx")      // B站短链，自动展开
+probe(source="5.89 复制打开抖音... https://v.douyin.com/xxx/")  // 抖音口令
+probe(source="/sdcard/DCIM/Camera/xxx.mp4")      // 本地文件
 ```
 
-### 参数
+---
+
+## 参数
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `source` | 必填 | 视频来源，或 `"screen"`、`"cleanup"` |
-| `grid` | `3x3` | 网格，最大 `8x8` = 64 格 |
-| `tile` | `720` | 单格宽度像素，240–1280 |
+| `source` | 必填 | 视频来源 |
+| `grid` | `3x3` | 网格，最大 `8x8`=64 格 |
+| `tile` | `720` | 单格宽度，240–1280 |
 | `from` | 无 | 起始时间，`90` / `1:30` / `1:02:03` |
 | `to` | 无 | 结束时间 |
 | `no_subs` | `false` | 不生成字幕条 |
-| `duration` | `20` | 屏幕模式：观察时长（秒） |
-| `interval` | `1.2` | 屏幕模式：截屏间隔（秒） |
-| `threshold` | `12` | 屏幕模式：变化分阈值（0-255），越大越不敏感 |
-| `cleanup` | 无 | 清理旧产物。传天数，0 = 清空全部 |
 
-### 屏幕模式用法
+---
 
-```js
-// 观察屏幕 20 秒
-probe(source="screen", duration=20)
-
-// 观察 30 秒，1.5 秒截一张，输出 4x4 网格
-probe(source="screen", duration=30, interval=1.5, grid="4x4")
-
-// 只关心大变化（阈值调高）
-probe(source="screen", duration=60, threshold=25)
-```
-
-### 输出位置
+## 四种产物
 
 ```
 /sdcard/Download/vprobe_out/<名字>_<网格>/
+├── sheet.jpg      网格总览（看叙事线）
+├── subs.jpg       字幕条（底部 17% 裁切放大，字小时读字用）
+├── frames/        原分辨率单帧（要细节时调）
+└── stamps/        带 mm:ss 时间码的单帧（定位用）
 ```
+
+实测：**4×4 / 720px，字幕已经能直接读清**，subs 是备选。
 
 ---
 
-## 单独用脚本
+## 三个平台怎么拿视频
 
-不想装插件也能直接用：
+### 本地文件
+直接读。
 
-```bash
-bash vprobe.sh BV1PHCTzWEmJ
-bash vprobe.sh "https://v.douyin.com/xxx/"
-bash vprobe.sh /sdcard/DCIM/Camera/xxx.mp4
-
-# 更多选项
-bash vprobe.sh --help
+### B站
 ```
-
-常用选项：
-
-```bash
---grid 4x4          网格
---tile 1080         单格宽度
---from 1:30         起始
---to 3:00           结束
---uniform           纯等间隔，不做变化点吸附
---no-subs           不生成字幕条
---no-frames         不保留原分辨率帧
---json              输出 JSON（给程序调用）
+API view 拿 cid → playurl 拿直链 → wget 下载 → 抽帧
 ```
+- 不需要登录
+- 参数：`qn=80&fnval=1&platform=pc&high_quality=1`（拿 720P）
+- **ffmpeg 直接读直链会 403，必须用 wget 下**
+- 缓存 `/tmp/vprobe_cache/<BV>.mp4`，同一视频只下一次
+- 短链（b23.tv / bili2233.cn）会 302 跳到带 BV 的地址，自动展开
 
-环境变量：
-
-```bash
-DEDUP=0             关掉去重
-DUP_THRESHOLD=15    去重阈值（越大越激进，默认 10）
+### 抖音
 ```
-
-屏幕模式单独用：
-
-```bash
-bash screencap.sh /path/to/screenshots --grid 3x3 --threshold 20
+browser:goto 分享页 → browser:run_code 读 URL 拿 ID
+→ 页面内 fetch /aweme/v1/web/aweme/detail/ → play_addr → wget
 ```
-
----
-
-## 清理
-
-产物和缓存会累积，需要主动清理。**不会自动跑**——没有定时器，没有后台进程。
-
-```js
-// 清 3 天前的（默认）
-probe(source="cleanup")
-
-// 清空全部
-probe(source="cleanup", cleanup=0)
-
-// 清 7 天前的
-probe(source="cleanup", cleanup=7)
-```
-
-清理对象：
-
-| 目录 | 说明 |
-|---|---|
-| `vprobe_out/` | 抽帧产物 |
-| `vprobe_shots/` | 截图临时目录 |
-| `/tmp/vprobe_cache/` | 下载的视频（比产物早 2 天清） |
-
-**保护措施：**
-
-- 脚本默认 dry-run，要 `--run` 才真删
-- 正在使用的目录会跳过（检查 `.tmp` 里有没有活跃文件）
-- 不常驻、不定时器、不自动跑
-
-单独用脚本：
-
-```bash
-bash cleanup.sh                 # 只看不删
-bash cleanup.sh --run           # 真删
-bash cleanup.sh --run --days 7  # 删 7 天前的
-bash cleanup.sh --all --run     # 清空全部
-```
+- **抖音有 Argus 风控**，Node 直接请求报 `Blocked by ArgusSecurityPlugin Uifid Not Found`
+- 现成的 `douyin_download` 插件已坏（抖音改了页面，`_ROUTER_DATA` 没了）
+- 必须真实浏览器打开页面、在页面内 fetch，才有 Cookie 和设备指纹
+- 短链跳转要等 3 秒，读不到 URL 时从 DOM 搜 `/video/(\d{15,})` 兜底
 
 ---
 
@@ -284,143 +86,93 @@ bash cleanup.sh --all --run     # 清空全部
 吸不到就保持等间隔
 ```
 
-**为什么这么设计：**
-
+**为什么这样：**
 - 只按变化点挑 → 转场全挤在开头，中段几十秒一帧没有，叙事线断
 - 只按等间隔 → 漏掉「只闪一两秒的关键画面」
 - 两者结合：等间隔保覆盖，吸附抓重点
 
-### dHash 去重
+### 去重挑选
 
 ```
 1. 抽 2 倍候选帧（4x4 → 抽 32 帧）
 2. 算 dHash（9x8 灰度 → 64 位指纹）
-3. 贪心挑选：和已选帧汉明距离 ≤ 阈值就跳过
+3. 贪心挑选：和已选帧汉明距离 ≤10 就跳过
 4. 多于 N 个就均匀抽稀，少于 N 个就全留
 ```
 
-dHash 实现（纯 shell + awk，不依赖图像库）：
-
+dHash 实现：
 ```bash
 ffmpeg -i frame.jpg -vf "scale=9:8,format=gray" -f rawvideo - | od -An -tu1
 # 72 字节 → 每行比较相邻像素 → 64 位指纹
 ```
 
-### 网格自适应
+可调：
+```bash
+DUP_THRESHOLD=15   # 阈值，越大越激进
+DEDUP=0            # 关掉去重
+```
 
-帧数除不尽原网格时，自动挑一个能整除的列数（8 帧 → 4×2，比 3×3 好）；实在除不开就把最后一帧重复填满。避免右下留黑块让模型误判。
+**实测效果**（Basalt 0.7.0 那个 PPT 视频）：
+- 改进前：16 格里 6 格是重复封面
+- 改进后：3 格封面，多出 10 项技术参数
+
+剩下的 3 格封面不是算法问题——它们是同一张幻灯片的不同讲解阶段（带不同标签和字幕），dHash 判断确实不同。
 
 ---
 
-## 平台接入
+## 踩过的坑
 
-### B站
-
-```
-API view 拿 cid → playurl 拿直链 → wget 下载 → 抽帧
-```
-
-- 不需要登录
-- 画质参数：`qn=80&fnval=1&platform=pc&high_quality=1`（拿 720P）
-- **ffmpeg 直接读直链会 403，必须用 wget 下**
-- 短链（`b23.tv` / `bili2233.cn`）会 302 跳到带 BV 的地址，自动展开
-
-### 抖音
-
-```
-browser:goto 分享页 → 页面内读 URL 拿 ID
-→ 页面内 fetch /aweme/v1/web/aweme/detail/ → play_addr → wget
-```
-
-抖音有 Argus 风控，普通 HTTP 请求会返回：
-
-```
-Blocked by ArgusSecurityPlugin Uifid Not Found
-```
-
-必须让真实浏览器先打开分享页，再在页面内发起 fetch——这样才能带上 Cookie 和设备指纹。
-
-短链跳转要等 3 秒左右；读不到 URL 时从 DOM 里搜 `/video/(\d{15,})` 兜底。
-
-### 屏幕
-
-截屏走宿主的 `capture_screenshot` 工具（proot 里跑不了 Android 的 `screencap`，动态链接器不兼容）。
-
-> `copy_file` 只认 VFS 路径，`/virtual/android/sdcard/...` 对应 proot 的 `/sdcard/...`。插件里要同时维护两套路径。
-
----
-
-## 已知问题
-
-| 问题 | 现象 | 处理 |
+| 坑 | 现象 | 解法 |
 |---|---|---|
-| 缺 `format=yuvj420p` | `Non full-range YUV is non-standard` | 脚本里已经加上 |
-| drawtext 冒号 | `No option name near '01:...'` | 需要两个反斜杠 `00\\:01` |
-| `apk add font-dejavu` 卡住 | 下载完不解压，占锁 | 杀掉 apk 进程、删 `/lib/apk/db/lock`，改用系统字体 |
-| wget 截断 | 视频后半段抽帧全失败 | 用 `Content-Length` 校验，不够就重下（最多 3 次） |
-| 重复画面占位 | 网格里多格是同一张幻灯片 | 已用 dHash 去重，阈值可调 |
-| `copy_file` 报 Permission denied | 目标路径不是 VFS 格式 | 用 `/virtual/android/sdcard/...`，不能用 `/tmp` |
-| 同名包导入不覆盖 | 报「已存在」但 enable 又说找不到 | 要同时改 `toolpkg_id`、子包 `id`、入口文件名 |
-| `cleanup=0` 被当成 falsy | 想清空却清了 3 天 | 用 `isNaN` 判断，不用 `||` |
+| 缺 `format=yuvj420p` | `Non full-range YUV is non-standard` | 抽帧和拼图都加 |
+| drawtext 冒号 | `No option name near '01:...'` | **要两个反斜杠**：`00\\:01` |
+| 最后一屏留黑块 | 右下黑格 | `rows = ceil(帧数/3)` 动态算 |
+| wget 悄悄截断 | 视频只到 176 秒，后面抽帧全失败 | HEAD 拿 Content-Length 比对，不够重下 3 次 |
+| apk 装字体卡死 | 下载完不解压，占锁 | 用系统字体 `/system/fonts/DroidSansFallbackBBK.ttf` |
+| `Tools.System.hiddenExec` 不存在 | 报 not a function | 用 `toolCall("execute_hidden_terminal_command", ...)` |
+| 插件里没有 `btoa` | `btoa is not defined` | 手写 base64 编码 |
+| `DEDUP` 没声明 | `set -u` 报错，去重静默失效 | 参数区显式声明 |
+| 时间戳对不上 | 帧重命名后顺序乱了 | 边选边记录真实时间到 `final_times.txt` |
 
 ---
 
-## 实测数据
+## 环境依赖
 
-### 视频模式
-
-| 视频 | 时长 | 网格 | 变化点 | 吸附 | 帧数 |
-|---|---|---|---|---|---|
-| B站 MV | 212s | 3x3 | 62 | 8/9 | 9 |
-| B站 技术讲解 | 120s | 4x4 | 7 | 7/16 | 16 |
-| 抖音 动漫剪辑 | 205s | 4x4 | 121 | 15/16 | 16 |
-| 抖音 短片 | 43s | 4x4 | 16 | 10/16 | 16 |
-
-**4×4 网格 + 720px 单格，字幕已经能直接读清**，`subs.jpg` 是字更小时的备选。
-
-### 屏幕模式
-
-| 场景 | 采帧 | 留帧 |
-|---|---|---|
-| 静止锁屏（6s） | 4 | 2 |
-
-Android 的 `screencap` 约 600ms/张，所以采样率上限约 0.8fps。
-
-### 清理
-
-清空全部产物和缓存：释放 **89.8 MB**（15 项）。
-
----
-
-## 文件结构
-
+**proot Alpine 3.23 aarch64：**
+```bash
+apk add ffmpeg          # 8.0.1，已装
+# 字体：从 /system/fonts 复制，不用 apk
 ```
-.
-├── README.md
-├── LICENSE
-├── src/
-│   ├── manifest.json      插件清单
-│   ├── main.js            插件入口
-│   └── video_probe.js     插件逻辑
-└── toolpkg/
-    ├── vprobe.sh          视频抽帧核心
-    ├── screencap.sh       屏幕筛选拼图
-    └── cleanup.sh         产物与缓存清理
+
+**插件 API：**
+```js
+toolCall("execute_hidden_terminal_command", { command, timeoutMs })  // 跑 shell
+toolCall("browser:goto", { url })                                     // 开页面
+toolCall("browser:run_code", { code })                                // 页面内执行
 ```
 
 ---
 
-## 致谢
+## 文件
 
-抽帧思路参考了这几个项目的公开文档：
+```
+/sdcard/Download/video_core/
+├── vprobe.sh          核心脚本（696 行）
+├── video_probe.js     插件源码（19 KB）
+├── framestat.sh       帧统计工具（dHash 调试用）
+├── dy_resolve.sh      抖音解析说明（实际在插件里）
+├── manifest.json      插件清单
+└── main.js            插件入口
+```
 
-- [dsh-media-caption](https://github.com/CleranceWang/dsh-media-caption) — 「只交素材，不做判断」的设计哲学、队列幂等
-- [dsh-bilibili](https://github.com/CZX2244/dsh-bilibili) — 两段式工作流、清晰帧优选
-- [dsh-bili-whale](https://github.com/Alterssss/dsh-bili-whale) — 参数化网格、SUBS 字幕条、分段直取
-- [dsh-see-now](https://github.com/SAOS-3624/dsh-see-now) — 屏幕模式的核心思路：先判断值不值得看，再决定传不传
+插件包：`/sdcard/Download/video_probe.toolpkg`（7.6 KB）
 
 ---
 
-## License
+## 还能做什么
 
-MIT
+- **B站字幕提取**：有官方 CC 字幕的话，直接拿文字比抽帧更准
+- **抖音图文**：抖音有图文模式，不是视频
+- **产物清理**：缓存视频和图片会占空间
+- **上市场**：要处理 ffmpeg 依赖的用户引导
+- **PPT 型视频优化**：降 scene 阈值到 0.03，或改用直方图差异检测页面切换
