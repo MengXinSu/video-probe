@@ -163,7 +163,7 @@ let resolvedScriptDir = "";
 
 /**
  * 找到 vprobe.sh 所在目录。
- * 顺序：环境变量 → 常见位置 → 当前工作目录。
+ * 顺序：环境变量 → 常见位置 → 当前目录 → 自动释放 → 工作区猜测。
  */
 async function findScriptDir() {
     // 缓存的目录可能已被移动或删除，用前先验一次
@@ -203,7 +203,19 @@ async function findScriptDir() {
         return lines[0];
     }
 
-    // 4. 常见工作区结构（Operit 的 projects/ 子目录）
+    // 4. 自动释放自带的脚本
+    try {
+        const dir = await ensureScripts();
+        const check = await sh('test -f "' + dir + '/vprobe.sh" && echo OK || echo NO', 5000);
+        if (check.output.indexOf("OK") >= 0) {
+            resolvedScriptDir = dir;
+            return dir;
+        }
+    } catch (e) {
+        // 释放失败就走下面的错误提示
+    }
+
+    // 5. 最后才猜常见工作区结构（开发环境用，市场用户通常用不到）
     const guess = await sh(
         'ls -d /sdcard/*/*/projects/video_core /sdcard/*/projects/video_core /storage/emulated/0/*/*/projects/video_core /storage/emulated/0/*/projects/video_core 2>/dev/null | head -1',
         10000
