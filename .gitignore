@@ -4,6 +4,9 @@ dist/
 packages/
 *.toolpkg
 
+# 由 build.py 从 src/video_probe.src.js + toolpkg/*.sh 生成
+src/video_probe.js
+
 # 抽帧输出
 video_out/
 vprobe_out/
