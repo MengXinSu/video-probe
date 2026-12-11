@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "api_version": "2.0.0",
+  "api_version": "2.0.1",
   "toolpkg_id": "com.videoprobe.video_probe",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": [
     "video-probe contributors"
   ],
@@ -12,7 +12,7 @@
     "en": "Video Probe"
   },
   "description": {
-    "zh": "把视频拆成模型能看懂的画面：网格总览、字幕条、带时间码单帧、原分辨率帧。支持本地文件、B站链接、抖音分享口令。",
+    "zh": "把视频拆成模型能看懂的画面：九宫格总览、字幕条、带时间码单帧、原分辨率帧。支持本地文件、B站链接、抖音分享口令。",
     "en": "Turn a video into readable visual material: grid overview, subtitle strips, timecoded frames, full-resolution frames."
   },
   "enabled_by_default": true,
