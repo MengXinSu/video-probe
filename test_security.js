@@ -22,7 +22,7 @@ const sandbox = {
 
 const vm = require("vm");
 const ctx = vm.createContext(sandbox);
-vm.runInContext(src + "\n;globalThis.__api = { detectPlatform, hostAllowed, firstUrlHost, shellQuote, safeGrid, safeTime, safeNumber, DOUYIN_HOSTS, BILI_HOSTS };", ctx);
+vm.runInContext(src + "\n;globalThis.__api = { detectPlatform, hostAllowed, firstUrlHost, urlParts, shellQuote, safeGrid, safeTime, safeNumber, DOUYIN_HOSTS, BILI_HOSTS };", ctx);
 
 const A = sandbox.__api;
 
@@ -105,6 +105,41 @@ check("假 b23.tv 被拒",
     A.detectPlatform("https://b23.tv.evil.com/x").kind === "unknown_host");
 check("完整B站链接带 BV 直接识别",
     A.detectPlatform("https://www.bilibili.com/video/BV1xx411c7mD").kind === "bilibili");
+
+console.log("\n=== 7. 审核复审项 ===");
+const srcRaw = fs.readFileSync(SRC, "utf8");
+check("源码里没有 VPROBE_DIR 读取", srcRaw.indexOf('"$VPROBE_DIR"') < 0 && srcRaw.indexOf("resolvedScriptDir") < 0);
+check("findScriptDir 每次都 verifyScripts", /await ensureScripts\(\);\s*\n\s*await verifyScripts\(dir\);/.test(srcRaw));
+check("调用脚本走全路径", srcRaw.indexOf("bash ' + shellQuote(scriptDir + '/vprobe.sh')") >= 0);
+check("屏幕模式 try/finally 清理 shotDir", /finally \{\s*\n\s*await sh\('rm -rf ' \+ shellQuote\(shotDir\), 10000\);/.test(srcRaw));
+check("safeTime 放行 1:08", A.safeTime("1:08") === "1:08");
+
+const vprobeSh = fs.readFileSync(path.join(__dirname, "toolpkg", "vprobe.sh"), "utf8");
+check("vprobe.sh 无 node -e 内联", vprobeSh.indexOf("node -e") < 0);
+check("to_seconds 十进制解析", vprobeSh.indexOf("10#$p") >= 0);
+
+console.log("\n=== 8. 无 URL 环境（插件运行时）===");
+const sbNoUrl = { console, setTimeout, toolCall: async () => ({}), complete: () => {} };
+const ctx2 = vm.createContext(sbNoUrl);
+vm.runInContext(src + "\n;globalThis.__api2 = { detectPlatform, firstUrlHost, urlParts };", ctx2);
+const B = sbNoUrl.__api2;
+
+check("urlParts 拆 host", B.urlParts("https://www.douyin.com/video/1").hostname === "www.douyin.com");
+check("urlParts 去端口", B.urlParts("https://www.douyin.com:443/video/1").hostname === "www.douyin.com");
+check("userinfo 不能冒充", B.urlParts("https://douyin.com@evil.com/x").hostname === "evil.com");
+check("反斜杠不能冒充", B.urlParts("https://evil.com\\@douyin.com/").hostname === "evil.com");
+check("无 URL 时能识别抖音链接", B.detectPlatform("https://www.douyin.com/video/7428858588996685056").kind === "douyin");
+check("无 URL 时能识别 B站链接", B.detectPlatform("https://www.bilibili.com/video/BV1xx411c7mD").kind === "bilibili");
+check("无 URL 时 attacker.com/douyin.com 仍被拒", B.detectPlatform("https://attacker.com/douyin.com").kind === "unknown_host");
+
+console.log("\n=== 9. ffmpeg 不抢 stdin ===");
+const nonCommentFfmpeg = function (text) {
+    return text.split("\n").filter(function (l) { return !/^\s*#/.test(l) && /\bffmpeg\b/.test(l); });
+};
+const vf = nonCommentFfmpeg(vprobeSh);
+const sf = nonCommentFfmpeg(fs.readFileSync(path.join(__dirname, "toolpkg", "screencap.sh"), "utf8"));
+check("vprobe.sh 的 ffmpeg 都带 -nostdin", vf.length > 0 && vf.every(function (l) { return l.indexOf("ffmpeg -nostdin") >= 0; }));
+check("screencap.sh 的 ffmpeg 都带 -nostdin", sf.length > 0 && sf.every(function (l) { return l.indexOf("ffmpeg -nostdin") >= 0; }));
 
 console.log("\n=== 结果 ===");
 console.log("PASS " + pass + " / FAIL " + fail);

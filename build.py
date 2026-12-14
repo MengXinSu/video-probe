@@ -4,7 +4,7 @@
 构建 video_probe.toolpkg
 
 做三件事：
-1. 计算三个 shell 脚本的 sha256，写进 src/video_probe.js 的 SCRIPT_HASHES
+1. 计算脚本（三个 .sh + bili_helper.js）的 sha256，写进 src/video_probe.js 的 SCRIPT_HASHES
 2. 把脚本内容以 base64 内嵌进 src/video_probe.js（EMBEDDED_SCRIPTS）
 3. 打包成 video_probe.toolpkg
 
@@ -37,13 +37,13 @@ TOOLPKG = os.path.join(ROOT, "toolpkg")
 BUILD = os.path.join(ROOT, "build")
 OUT = os.path.join(ROOT, "video_probe.toolpkg")
 
-SCRIPTS = ["vprobe.sh", "screencap.sh", "cleanup.sh"]
+SCRIPTS = ["vprobe.sh", "screencap.sh", "cleanup.sh", "bili_helper.js"]
 
 HASH_PLACEHOLDER = "__SCRIPT_HASHES__"
 
 EMBED_HEADER = """// ---------------------------------------------------------------- 内嵌脚本
 
-// 三个 shell 脚本随包分发，首次运行时释放到设备私有目录。
+// 全部脚本文件（三个 .sh + bili_helper.js）随包分发，首次运行时释放到设备私有目录。
 // 内容以 base64 存，落地时逐字节还原，避免字符串转义出错。
 // 由 build.py 注入，勿手改。要改脚本请改 toolpkg/*.sh 再重新构建。
 const EMBEDDED_SCRIPTS_B64 = {
@@ -61,8 +61,13 @@ const SCRIPT_VERSION = "__VERSION__";
 async function ensureScripts() {
     const verFile = EMBED_DIR + "/.vprobe_version";
     const cur = await sh('cat ' + shellQuote(verFile) + ' 2>/dev/null', 5000);
-    if (String(cur.output || "").trim() === SCRIPT_VERSION) {
-        return EMBED_DIR;
+    // 不能要求整段输出刚好等于版本号：宿主的隐藏终端偶尔会把提示符
+    // 混进 output 里。按行比对，只要有一行是版本号就算匹配。
+    const curLines = String(cur.output || "").split("\\n");
+    for (let i = 0; i < curLines.length; i++) {
+        if (curLines[i].trim() === SCRIPT_VERSION) {
+            return EMBED_DIR;
+        }
     }
 
     await sh('mkdir -p ' + shellQuote(EMBED_DIR), 10000);
@@ -71,12 +76,16 @@ async function ensureScripts() {
         const b64 = EMBEDDED_SCRIPTS_B64[name];
         // 走 shell 的 base64 -d 落地：宿主 write_file 对 proot 内路径
         // 不一定能写，shell 一定可以。
-        const r = await sh(
+        await sh(
             'printf %s ' + shellQuote(b64) + ' | base64 -d > ' +
             shellQuote(EMBED_DIR + "/" + name) + ' && echo WROTE || echo FAIL',
             20000
         );
-        if (String(r.output || "").indexOf("WROTE") < 0) {
+        // 不能只看 WROTE（输出里可能混进提示符噪声），直接按 sha256 验：
+        // 对不上才算失败，同时也确认落地字节完全一致。
+        const chk = await sh('sha256sum ' + shellQuote(EMBED_DIR + "/" + name) + ' 2>/dev/null', 8000);
+        const got = (String(chk.output || "").match(/[0-9a-f]{64}/) || [""])[0];
+        if (got !== SCRIPT_HASHES[name]) {
             throw new Error("释放脚本失败：" + name);
         }
     }
@@ -98,6 +107,21 @@ def read(path):
         return f.read()
 
 
+def copy_plain(src, dst):
+    """复制文件内容 + 权限，不复制时间戳。
+    共享存储/SAF 文件系统不支持 utime，shutil.copy2 会抛 OSError(95)。
+    """
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(src, "rb") as f:
+        data = f.read()
+    with open(dst, "wb") as f:
+        f.write(data)
+    try:
+        shutil.copymode(src, dst)
+    except OSError:
+        pass
+
+
 def write(path, text):
     with io.open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
@@ -117,7 +141,7 @@ def sha256_of_file(path):
 
 
 def build_scripts():
-    """读三个脚本，算 hash，返回 (hashes, b64map)。"""
+    """读全部脚本文件，算 hash，返回 (hashes, b64map)。"""
     hashes = {}
     b64map = {}
     for name in SCRIPTS:
@@ -206,14 +230,19 @@ def main():
     os.makedirs(os.path.join(BUILD, "dist"))
     os.makedirs(os.path.join(BUILD, "packages"))
 
-    shutil.copy2(os.path.join(SRC, "main.js"), os.path.join(BUILD, "dist", "main.js"))
-    shutil.copy2(out_js, os.path.join(BUILD, "packages", "video_probe.js"))
-    shutil.copy2(manifest_path, os.path.join(BUILD, "manifest.json"))
+    copy_plain(os.path.join(SRC, "main.js"), os.path.join(BUILD, "dist", "main.js"))
+    copy_plain(out_js, os.path.join(BUILD, "packages", "video_probe.js"))
+    copy_plain(manifest_path, os.path.join(BUILD, "manifest.json"))
 
     # resources（logo 等）
     res_src = os.path.join(SRC, "resources")
     if os.path.isdir(res_src):
-        shutil.copytree(res_src, os.path.join(BUILD, "resources"))
+        for root, _d, names in os.walk(res_src):
+            rel = os.path.relpath(root, res_src)
+            dest = os.path.join(BUILD, "resources", rel) if rel != "." else os.path.join(BUILD, "resources")
+            os.makedirs(dest, exist_ok=True)
+            for n in names:
+                copy_plain(os.path.join(root, n), os.path.join(dest, n))
         print("打包 resources: %s" % ", ".join(sorted(os.listdir(res_src))))
 
     # 校验 manifest 里声明的 resource 都真的存在

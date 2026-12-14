@@ -63,6 +63,10 @@ if ! [[ "$CACHE_DAYS" =~ ^[0-9]+$ ]]; then
     exit 2
 fi
 
+# 按十进制解析（10#）：防止 08 这类前导零被 Bash 算术当成八进制
+KEEP_DAYS=$(( 10#$KEEP_DAYS ))
+CACHE_DAYS=$(( 10#$CACHE_DAYS ))
+
 # --all：清空所有，不管几天
 if [ "$ALL" -eq 1 ]; then
     KEEP_DAYS=0
@@ -297,11 +301,8 @@ scan_cache
 
 echo ""
 
-# 空目录顺手删掉（不占空间，但看着乱）
-if [ "$RUN" -eq 1 ]; then
-    find "$OUT_DIR" -maxdepth 1 -type d -empty -delete 2>/dev/null || true
-    find "$SHOTS_DIR" -maxdepth 1 -type d -empty -delete 2>/dev/null || true
-fi
+# 不再「顺手」删空目录：根目录下可能有不是本插件的目录，
+# 无法确认归属的一律不碰（清理范围只限本插件能够确认归属的产物）。
 
 # 全清（--days 0）时把空壳目录一起收掉，但只在确认是自己的目录时动手
 if [ "$RUN" -eq 1 ] && [ "$KEEP_DAYS" -eq 0 ]; then

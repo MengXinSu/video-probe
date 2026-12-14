@@ -66,12 +66,22 @@ to_seconds() {
         local sec=0
         local i=0
         while [ $i -lt $n ]; do
-            sec=$(( sec * 60 + ${parts[$i]} ))
+            local p="${parts[$i]}"
+            # 纯数字且按十进制解析：10# 前缀防止 08/09 被 Bash 当八进制而报错
+            if ! [[ "$p" =~ ^[0-9]{1,6}$ ]]; then
+                echo "时间格式错误：$t" >&2
+                return 1
+            fi
+            sec=$(( sec * 60 + 10#$p ))
             i=$(( i + 1 ))
         done
         echo "$sec"
     else
-        echo "$t"
+        if ! [[ "$t" =~ ^[0-9]{1,6}$ ]]; then
+            echo "时间格式错误：$t" >&2
+            return 1
+        fi
+        echo "$(( 10#$t ))"
     fi
 }
 
@@ -86,8 +96,8 @@ while [ $# -gt 0 ]; do
         --grid)        GRID="$2"; shift 2 ;;
         --tile)        TILE="$2"; shift 2 ;;
         --out)         OUT_DIR="$2"; shift 2 ;;
-        --from)        FROM_SEC=$(to_seconds "$2"); shift 2 ;;
-        --to)          TO_SEC=$(to_seconds "$2"); shift 2 ;;
+        --from)        FROM_SEC=$(to_seconds "$2") || exit 2; shift 2 ;;
+        --to)          TO_SEC=$(to_seconds "$2") || exit 2; shift 2 ;;
         --uniform)     UNIFORM=1; shift ;;
         --no-subs)     WANT_SUBS=0; shift ;;
         --no-frames)   WANT_FRAMES=0; shift ;;
@@ -117,11 +127,21 @@ extract_bvid() {
     return 1
 }
 
+# B站请求助手：固定的 Node 程序，与 vprobe.sh 同目录（插件释放并做 sha256 校验）
+# 远端数据（bvid / cid / 播放地址）一律走 argv 传参，不拼进 JS 源码
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+BILI_HELPER="$SELF_DIR/bili_helper.js"
+
 # B站：BV号/链接 → 本地文件（下载到临时目录）
 resolve_bilibili() {
     local bvid="$1"
     local cache_dir="${VPROBE_CACHE:-/tmp/vprobe_cache}"
     mkdir -p "$cache_dir"
+
+    if [ ! -f "$BILI_HELPER" ]; then
+        echo "缺少 bili_helper.js（应与 vprobe.sh 放在同一目录）：$BILI_HELPER" >&2
+        return 1
+    fi
 
     local cached="$cache_dir/${bvid}.mp4"
 
@@ -132,25 +152,16 @@ resolve_bilibili() {
     fi
 
     local info
-    info=$(node -e "
-        fetch('https://api.bilibili.com/x/web-interface/view?bvid=$bvid', {
-            headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://www.bilibili.com/' }
-        }).then(r => r.json()).then(d => {
-            if (d.code !== 0) { console.error('API ' + d.code + ' ' + d.message); process.exit(1) }
-            const v = d.data;
-            const cid = v.pages && v.pages[0] ? v.pages[0].cid : v.cid;
-            console.log(JSON.stringify({ cid, title: v.title, duration: v.duration }));
-        }).catch(e => { console.error(e.message); process.exit(1) })
-    " 2>&1)
-
-    if [ $? -ne 0 ] || [ -z "$info" ]; then
+    local rc_info=0
+    info=$(node "$BILI_HELPER" view "$bvid" 2>&1) || rc_info=$?
+    if [ "$rc_info" -ne 0 ] || [ -z "$info" ]; then
         echo "拿不到视频信息: $info" >&2
         return 1
     fi
 
     local cid title
-    cid=$(echo "$info" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{console.log(JSON.parse(s).cid)}catch(e){process.exit(1)}})" 2>/dev/null)
-    title=$(echo "$info" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{console.log(JSON.parse(s).title)}catch(e){process.exit(1)}})" 2>/dev/null)
+    cid=$(printf '%s' "$info" | node "$BILI_HELPER" parse cid 2>/dev/null || true)
+    title=$(printf '%s' "$info" | node "$BILI_HELPER" parse title 2>/dev/null || true)
 
     if [ -z "$cid" ]; then
         echo "拿不到 cid" >&2
@@ -160,18 +171,9 @@ resolve_bilibili() {
     echo "B站: ${title:-未知标题}" >&2
 
     local url
-    url=$(node -e "
-        fetch('https://api.bilibili.com/x/player/playurl?bvid=$bvid&cid=$cid&qn=80&fnval=1&platform=pc&high_quality=1', {
-            headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://www.bilibili.com/' }
-        }).then(r => r.json()).then(d => {
-            if (d.code !== 0) { console.error('playurl ' + d.code); process.exit(1) }
-            const u = d.data && d.data.durl && d.data.durl[0];
-            if (!u) { console.error('没有直链（可能需要登录或只有 dash 流）'); process.exit(1) }
-            console.log(u.url);
-        }).catch(e => { console.error(e.message); process.exit(1) })
-    " 2>&1)
-
-    if [ $? -ne 0 ] || [ -z "$url" ]; then
+    local rc_url=0
+    url=$(node "$BILI_HELPER" playurl "$bvid" "$cid" 2>&1) || rc_url=$?
+    if [ "$rc_url" -ne 0 ] || [ -z "$url" ]; then
         echo "拿不到直链: $url" >&2
         return 1
     fi
@@ -187,11 +189,7 @@ resolve_bilibili() {
 
         # 拿远端大小（Content-Length）用于校验
         local remote_size
-        remote_size=$(node -e "
-            fetch('$url', { method: 'HEAD', headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://www.bilibili.com/' } })
-                .then(r => { const n = r.headers.get('content-length'); if (n) console.log(n) })
-                .catch(() => {})
-        " 2>/dev/null || true)
+        remote_size=$(node "$BILI_HELPER" head "$url" 2>/dev/null || true)
 
         wget -q --header='Referer: https://www.bilibili.com/' \
              --header='User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' \
@@ -365,7 +363,7 @@ fmt_time() {
 scene_times() {
     local file="$1"
     local th="$2"
-    ffmpeg -hide_banner -i "$file" \
+    ffmpeg -nostdin -hide_banner -i "$file" \
         -vf "select='gt(scene,${th})',metadata=print:file=-" \
         -an -f null - 2>/dev/null \
         | grep -oE 'pts_time:[0-9.]+' \
@@ -488,7 +486,7 @@ grab_frame() {
     # 关键帧附近抽不到时往前退一点重试（有些容器 seek 精度差）
     for adj in 0 0.3 0.6 1.0; do
         seeka=$(awk -v v="$seek" -v a="$adj" 'BEGIN{ x = v - a; if (x < 0) x = 0; printf "%.3f", x }')
-        ffmpeg -y -loglevel error -ss "$seeka" -i "$VIDEO" \
+        ffmpeg -nostdin -y -loglevel error -ss "$seeka" -i "$VIDEO" \
             -frames:v 1 -vf "format=yuvj420p" -q:v "$QUALITY" \
             "$TMP_DIR/$name.jpg" 2>/dev/null || true
         if [ -f "$TMP_DIR/$name.jpg" ] && [ -s "$TMP_DIR/$name.jpg" ]; then
@@ -539,7 +537,7 @@ fi
 
 # dHash：缩到 9x8 灰度，比较相邻像素，得 64 位指纹。
 frame_hash() {
-    ffmpeg -v error -i "$1" -vf "scale=9:8,format=gray" -f rawvideo - 2>/dev/null \
+    ffmpeg -nostdin -v error -i "$1" -vf "scale=9:8,format=gray" -f rawvideo - 2>/dev/null \
     | od -An -tu1 -v \
     | awk '
         { for (i = 1; i <= NF; i++) px[n++] = $i }
@@ -751,7 +749,7 @@ if [ "$WANT_STAMPS" -eq 1 ]; then
             # 这里生成 "00\\:01" 这样的形态（字面上是两个反斜杠）。
             STAMP_ESC=$(printf '%s' "$STAMP" | awk '{ gsub(/:/, "\\\\\\\\:"); print }')
             # 半透明黑底 + 白字，放左下角（右下常见水印位）
-            ffmpeg -y -loglevel error -i "$TMP_DIR/$NAME.jpg" \
+            ffmpeg -nostdin -y -loglevel error -i "$TMP_DIR/$NAME.jpg" \
                 -vf "drawtext=fontfile=$FONT:text=${STAMP_ESC}:fontcolor=white:fontsize=28:box=1:boxcolor=black@0.6:boxborderw=6:x=12:y=h-th-12" \
                 -frames:v 1 -q:v "$QUALITY" \
                 "$STAMPS_DIR/$NAME.jpg" 2>/dev/null || cp "$TMP_DIR/$NAME.jpg" "$STAMPS_DIR/$NAME.jpg"
@@ -826,7 +824,7 @@ if [ $(( FRAME_COUNT % FIT_COLS )) -ne 0 ]; then
     HOW="$HOW；末尾 ${NEED} 格重复填充"
 fi
 
-ffmpeg -y -loglevel error -i "$TMP_DIR/f%02d.jpg" \
+ffmpeg -nostdin -y -loglevel error -i "$TMP_DIR/f%02d.jpg" \
     -vf "scale=${TILE}:-1,format=yuvj420p,tile=${FIT_COLS}x${FIT_ROWS}" \
     -frames:v 1 "$SHEET" 2>/dev/null || true
 
@@ -842,7 +840,7 @@ SUBS=""
 if [ "$WANT_SUBS" -eq 1 ]; then
     SUBS="$OUT_DIR/subs.jpg"
     # 裁底部字幕带 → 放大到 1280 宽 → 竖着拼
-    ffmpeg -y -loglevel error -i "$TMP_DIR/f%02d.jpg" \
+    ffmpeg -nostdin -y -loglevel error -i "$TMP_DIR/f%02d.jpg" \
         -vf "crop=iw:ih*${SUBS_RATIO}:0:ih*(1-${SUBS_RATIO}),scale=1280:-1,format=yuvj420p,tile=1x${FRAME_COUNT}" \
         -frames:v 1 "$SUBS" 2>/dev/null || true
     if [ ! -f "$SUBS" ] || [ ! -s "$SUBS" ]; then

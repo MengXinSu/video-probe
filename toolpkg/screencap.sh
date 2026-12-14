@@ -58,6 +58,9 @@ if ! [[ "$COLS" =~ ^[0-9]+$ ]] || ! [[ "$ROWS" =~ ^[0-9]+$ ]]; then
     echo "网格格式错误" >&2
     exit 2
 fi
+# 十进制解析（10#），防止 08 这类前导零被当成八进制
+COLS=$(( 10#$COLS ))
+ROWS=$(( 10#$ROWS ))
 N=$(( COLS * ROWS ))
 
 if [ -z "$OUT_FILE" ]; then
@@ -92,9 +95,15 @@ if ! [[ "$THRESHOLD" =~ ^[0-9]+$ ]]; then
     echo "阈值必须是非负整数，收到：$THRESHOLD" >&2
     exit 2
 fi
+THRESHOLD=$(( 10#$THRESHOLD ))
 
 # 单格宽度范围
-if ! [[ "$TILE" =~ ^[0-9]+$ ]] || [ "$TILE" -lt 240 ] || [ "$TILE" -gt 1280 ]; then
+if ! [[ "$TILE" =~ ^[0-9]+$ ]]; then
+    echo "单格宽度应在 240-1280 之间，收到：$TILE" >&2
+    exit 2
+fi
+TILE=$(( 10#$TILE ))
+if [ "$TILE" -lt 240 ] || [ "$TILE" -gt 1280 ]; then
     echo "单格宽度应在 240-1280 之间，收到：$TILE" >&2
     exit 2
 fi
@@ -115,7 +124,7 @@ frame_diff() {
 
     # 两个缩略图逐像素差
     local score
-    score=$(ffmpeg -v error -i "$a" -i "$b" \
+    score=$(ffmpeg -nostdin -v error -i "$a" -i "$b" \
         -filter_complex "[0:v]scale=64:36,format=gray[x];[1:v]scale=64:36,format=gray[y];[x][y]blend=all_mode=difference,format=gray,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-" \
         -f null - 2>/dev/null \
         | grep -oE 'YAVG=[0-9.]+' | head -1 | cut -d= -f2 || echo "0")
@@ -154,7 +163,7 @@ IDX=0
 for f in "${FRAMES[@]}"; do
     if [ -z "$PREV" ]; then
         # 第一帧永远保留。必须转成真正的 JPEG，不能只改后缀。
-        ffmpeg -y -loglevel error -i "$f" -vf "format=yuvj420p" -q:v 2 "$TMP_DIR/k$(printf '%03d' "$KEPT").jpg" 2>/dev/null || continue
+        ffmpeg -nostdin -y -loglevel error -i "$f" -vf "format=yuvj420p" -q:v 2 "$TMP_DIR/k$(printf '%03d' "$KEPT").jpg" 2>/dev/null || continue
         echo "$IDX 0 $(basename "$f") keep" >> "$SCORES_FILE"
         KEPT=$(( KEPT + 1 ))
         PREV="$f"
@@ -165,7 +174,7 @@ for f in "${FRAMES[@]}"; do
     S=$(frame_diff "$PREV" "$f")
 
     if [ "$S" -ge "$THRESHOLD" ]; then
-        ffmpeg -y -loglevel error -i "$f" -vf "format=yuvj420p" -q:v 2 "$TMP_DIR/k$(printf '%03d' "$KEPT").jpg" 2>/dev/null || true
+        ffmpeg -nostdin -y -loglevel error -i "$f" -vf "format=yuvj420p" -q:v 2 "$TMP_DIR/k$(printf '%03d' "$KEPT").jpg" 2>/dev/null || true
         if [ -f "$TMP_DIR/k$(printf '%03d' "$KEPT").jpg" ]; then
             echo "$IDX $S $(basename "$f") keep" >> "$SCORES_FILE"
             KEPT=$(( KEPT + 1 ))
@@ -180,7 +189,7 @@ done
 
 # 一帧都没留下（比如全是同一画面）→ 用最后一帧兜底
 if [ "$KEPT" -eq 0 ]; then
-    ffmpeg -y -loglevel error -i "${FRAMES[$((TOTAL - 1))]}" -vf "format=yuvj420p" -q:v 2 "$TMP_DIR/k000.jpg" 2>/dev/null || true
+    ffmpeg -nostdin -y -loglevel error -i "${FRAMES[$((TOTAL - 1))]}" -vf "format=yuvj420p" -q:v 2 "$TMP_DIR/k000.jpg" 2>/dev/null || true
     KEPT=1
 fi
 
@@ -234,7 +243,7 @@ if [ $(( FINAL_COUNT % FIT_COLS )) -ne 0 ]; then
     fi
 fi
 
-ffmpeg -y -loglevel error -i "$TMP_DIR/s%03d.jpg" \
+ffmpeg -nostdin -y -loglevel error -i "$TMP_DIR/s%03d.jpg" \
     -vf "scale=${TILE}:-1,format=yuvj420p,tile=${FIT_COLS}x${FIT_ROWS}" \
     -frames:v 1 "$OUT_FILE" 2>/dev/null || true
 

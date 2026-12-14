@@ -100,7 +100,7 @@ apk add font-dejavu
 
 ### 1. 脚本：不用手动放
 
-三个脚本（`vprobe.sh` / `screencap.sh` / `cleanup.sh`）已经内嵌在插件里。
+三个脚本（`vprobe.sh` / `screencap.sh` / `cleanup.sh`）和 `bili_helper.js` 已经内嵌在插件里。
 **首次调用 probe 时自动释放**到 `/root/.video_core/`（proot 私有目录），装完就能用。
 
 为什么放这里：
@@ -118,17 +118,11 @@ apk add font-dejavu
 - 版本号（`.vprobe_version`）和插件一致 → 跳过
 - 版本不一致 → 重写
 
-**每次执行前校验 sha256**：三个脚本的哈希在构建时写死在代码里，
-对不上就拒绝运行。目录被人换过文件时能立刻发现。
+**每次执行前校验 sha256**：三个脚本 + `bili_helper.js` 的哈希在构建时写死在代码里，
+每次调用都重新校验（不缓存解析结果），对不上就拒绝运行。目录被人换过文件时能立刻发现。
 
-如果你想用自己改过的脚本，设环境变量指向你自己的目录：
-
-```bash
-export VPROBE_DIR=/your/private/path
-```
-
-要求：绝对路径，不能含 `..`、空格、引号、`$` 等特殊字符。
-注意这条路**跳过 hash 校验**（因为不知道你的版本长什么样），只在你自己信任的目录里用。
+脚本只能从 `/root/.video_core/` 执行：不接受 `VPROBE_DIR` 之类的目录覆盖，
+共享存储里的同名文件也不会被执行。
 
 ### 2. 构建并安装
 
@@ -138,7 +132,7 @@ python3 build.py
 
 构建做两件事：
 
-1. 把 `toolpkg/*.sh` 内嵌进 `src/video_probe.src.js`，生成 `src/video_probe.js`
+1. 把 `toolpkg/` 下的脚本（三个 `.sh` + `bili_helper.js`）内嵌进 `src/video_probe.src.js`，生成 `src/video_probe.js`
 2. 打包成 `video_probe.toolpkg`
 
 **改脚本请改 `toolpkg/*.sh`，改逻辑请改 `src/video_probe.src.js`。**
@@ -280,7 +274,7 @@ probe(source="BV1xxx", to="90")
 
 ## 单独用脚本
 
-不想装插件也能直接用：
+不想装插件也能直接用（B站解析需要同目录的 `bili_helper.js`）：
 
 ```bash
 bash vprobe.sh BV1xx411c7mD
@@ -487,7 +481,18 @@ function hostAllowed(host, list) {
 - 脚本释放到 `/root/.video_core/`（App 私有空间，其他应用无写权限）
 - 共享存储不再作为候选路径
 - **每次执行前校验 sha256**，构建时写死在代码里，对不上直接拒绝
-- `VPROBE_DIR` 仍可用，但要求绝对路径且不含特殊字符
+- 不再有目录覆盖入口（`VPROBE_DIR` 已移除）
+
+**v0.3.1 复审再修**：
+
+- 每次调用都重新做 sha256 校验（不再缓存「已校验」结果），覆盖全部 4 个文件
+- 调用脚本一律用全路径（`bash '/root/.video_core/xxx.sh'`）
+- B 站请求改成固定程序 `bili_helper.js`，`bvid` / `cid` / 播放地址只走 argv；`vprobe.sh` 里已无 `node -e` 内联代码
+- `cleanup.sh` 不再 `find -empty -delete` 删空目录
+- 屏幕模式用 `try/finally` 保证本轮临时截图一定被删
+- `to_seconds` 按十进制解析，修 `1:08` / `1:09` 在 Bash 算术里报错
+- 用自写 `urlParts()` 替代 `new URL()`（插件运行时没有 URL，0.3.0 里所有链接输入都会误报「认不出这个来源」）
+- 所有 `ffmpeg` 加 `-nostdin`：之前在 `while read` 里跑 ffmpeg 会抢 stdin，把后续时间戳/文件名吃掉几个字符（时间会变成 `.600`、`250` 这种，JSON 也会坏）
 
 ### 三、命令注入防护
 
@@ -541,7 +546,7 @@ if (/[`$;|&<>(){}\[\]!*?~#\n\r]/.test(text)) {
 | 自定义 cache 目录含无关文件 | 无关文件全部保留 |
 | 篡改 `/root/.video_core/vprobe.sh` | sha256 校验拒绝执行 |
 
-自动化测试：`test_security.js`（27 项）+ `test_douyin.js`（9 项），全部通过。
+自动化测试：`test_security.js`（43 项）+ `test_douyin.js`（9 项），全部通过。
 
 ---
 
@@ -599,7 +604,7 @@ Android 的 `screencap` 约 600ms/张，实际采样率约 0.5 fps。
 ├── LICENSE
 ├── build.py               构建脚本（内嵌脚本 + 打包）
 ├── verify_embed.py        验证脚本释放与 sha256
-├── test_security.js       安全单测（27 项）
+├── test_security.js       安全单测（43 项）
 ├── test_douyin.js         抖音链路单测（9 项）
 ├── test_real_cdn.js       CDN 白名单回归（9 项）
 ├── src/
@@ -610,7 +615,8 @@ Android 的 `screencap` 约 600ms/张，实际采样率约 0.5 fps。
 └── toolpkg/
     ├── vprobe.sh          视频抽帧核心
     ├── screencap.sh       屏幕筛选拼图
-    └── cleanup.sh         产物与缓存清理
+    ├── cleanup.sh         产物与缓存清理
+    └── bili_helper.js     B站请求助手（固定 Node 程序，argv 传参）
 ```
 
 `src/video_probe.js`（内嵌脚本的成品）由 `build.py` 生成，不入库。
@@ -618,7 +624,7 @@ Android 的 `screencap` 约 600ms/张，实际采样率约 0.5 fps。
 ### 跑测试
 
 ```bash
-node test_security.js     # 27 项：host 白名单、shellQuote、参数校验
+node test_security.js     # 43 项：host 白名单、shellQuote、参数校验
 node test_douyin.js       # 9 项：抖音六道关（mock）
 node test_real_cdn.js     # 9 项：真实 CDN host 放行 + 恶意变体拦截
 python3 verify_embed.py   # 释放脚本后逐字节校验 sha256

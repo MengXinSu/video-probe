@@ -36,11 +36,11 @@ if not h:
 
 hashes = dict(re.findall(r'"([^"]+)":\s*"([0-9a-f]{64})"', h.group(1)))
 
-if len(entries) != 3:
-    print("FAIL: 内嵌脚本数量不是 3，实际 %d" % len(entries))
+if len(entries) != 4:
+    print("FAIL: 内嵌文件数量不是 4，实际 %d" % len(entries))
     sys.exit(1)
-if len(hashes) != 3:
-    print("FAIL: hash 表数量不是 3，实际 %d" % len(hashes))
+if len(hashes) != 4:
+    print("FAIL: hash 表数量不是 4，实际 %d" % len(hashes))
     sys.exit(1)
 
 os.makedirs(TARGET, exist_ok=True)

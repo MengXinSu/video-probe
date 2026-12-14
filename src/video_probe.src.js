@@ -154,88 +154,56 @@ function unwrapText(raw) {
 //
 // 共享存储（/sdcard/...）一律不作为执行源：审核明确指出
 // 「优先执行共享存储中已有的脚本」是安全风险，而且确实成立。
+// 也不再接受 VPROBE_DIR 之类的目录覆盖 —— 脚本只能从这里执行。
 const SCRIPT_DIR = "/root/.video_core";
 
-// 允许用户显式覆盖，但必须是绝对路径且不含元字符。
-// 这个入口是「我自己知道自己在做什么」的开关，不是默认路径。
+// 下载缓存目录（只放视频/临时文件，不是执行源）。
 const CACHE_DIR = "/tmp/vprobe_cache";
 
 // 脚本完整性校验：构建时由 build.py 写入真实 sha256。
-// 每次执行前比对，不一致就拒绝跑 —— 防止目录被换文件。
+// 每次调用都重新校验，不缓存解析结果 —— 目录被换文件时立刻停手。
 const SCRIPT_HASHES = __SCRIPT_HASHES__;
-
-let resolvedScriptDir = "";
-let scriptDirVerified = false;
-
 
 /**
  * 找到并校验脚本目录。
  *
- * 只认两处：
- *   1. 插件自带的释放目录（SCRIPT_DIR，App 私有空间）
- *   2. 环境变量 VPROBE_DIR（用户显式指定，必须绝对路径且无元字符）
+ * 只有一处：插件自带的释放目录（SCRIPT_DIR，App 私有空间）。
+ * 不再读 VPROBE_DIR，也没有任何共享存储候选。
  *
- * 共享存储不再作为候选。审核那条「优先执行共享存储中已有的脚本」
- * 之所以成立，就是因为这里以前把 /sdcard/Download/video_core 排在自动释放之前。
+ * 每次调用都走一遍 ensureScripts（版本一致只跳过写入）+ verifyScripts，
+ * 不缓存「已解析/已校验」状态 —— 审核要求每次执行前都校验将要运行的脚本。
  */
 async function findScriptDir() {
-    // 已解析且校验过的目录，先验一次存活再复用
-    if (resolvedScriptDir && scriptDirVerified) {
-        const alive = await sh('test -f ' + shellQuote(resolvedScriptDir + '/vprobe.sh') + ' && echo OK || echo NO', 5000);
-        if (String(alive.output || "").indexOf("OK") >= 0) {
-            return resolvedScriptDir;
-        }
-        resolvedScriptDir = "";
-        scriptDirVerified = false;
-    }
-
-    // 1. 环境变量（用户显式覆盖）
-    //
-    // 注意：宿主的隐藏终端偶尔会把提示符（形如 localhost:/root# ）和命令
-    // 一起回显进 output。这里必须只认「以 / 开头的绝对路径」，
-    // 否则提示符文本会被当成 VPROBE_DIR 的值，导致每次调用都误报错。
-    const fromEnv = await sh('echo -n "$VPROBE_DIR"', 5000);
-    let envDir = String(fromEnv.output || "").trim();
-    // 只取第一行，且必须以 / 开头 —— 不是就当作没设
-    envDir = envDir.split("\n")[0].trim();
-    if (envDir && envDir.charAt(0) !== "/") {
-        envDir = "";
-    }
-    if (envDir) {
-        if (!/^\/[A-Za-z0-9_\-.\/]+$/.test(envDir) || envDir.indexOf("..") >= 0) {
-            throw new Error(
-                "VPROBE_DIR 只能是不含特殊字符的绝对路径（不能有 ..、空格、引号、$ 等），" +
-                "当前值：" + envDir.slice(0, 120)
-            );
-        }
-        const check = await sh('test -f ' + shellQuote(envDir + '/vprobe.sh') + ' && echo OK || echo NO', 5000);
-        if (check.output.indexOf("OK") >= 0) {
-            resolvedScriptDir = envDir;
-            scriptDirVerified = true;
-            return envDir;
-        }
-        // 环境变量给了但文件不在，直接报错，不要悄悄回落到别处
-        throw new Error("VPROBE_DIR 指向的目录里没有 vprobe.sh：" + envDir);
-    }
-
-    // 2. 自带脚本（App 私有目录，每次执行前校验 hash）
     const dir = await ensureScripts();
     await verifyScripts(dir);
-
-    resolvedScriptDir = dir;
-    scriptDirVerified = true;
     return dir;
 }
 
 /**
  * 校验脚本完整性。
- * 只有 hash 对得上才允许执行 —— 目录被换文件时立刻停手。
+ * 一次 sha256sum 校验全部内嵌文件（vprobe.sh / screencap.sh / cleanup.sh / bili_helper.js），
+ * 只有 hash 全对得上才允许执行 —— 目录被换文件时立刻停手。
  */
 async function verifyScripts(dir) {
-    for (const name of Object.keys(SCRIPT_HASHES)) {
+    const names = Object.keys(SCRIPT_HASHES);
+    const args = names.map(function (n) { return shellQuote(dir + "/" + n); }).join(" ");
+    const r = await sh("sha256sum " + args + " 2>/dev/null", 8000);
+
+    // 输出形如：<64 位 hex>  <路径>。宿主回显的提示符等噪声行会被正则过滤掉，
+    // 正则不锚定行首，避免提示符和输出挤在同一行时解析失败。
+    const gotMap = {};
+    const lines = String(r.output || "").split("\n");
+    for (let i = 0; i < lines.length; i++) {
+        const m = lines[i].match(/([0-9a-f]{64})\s+(\S+)/);
+        if (!m) continue;
+        const parts = m[2].split("/");
+        gotMap[parts[parts.length - 1]] = m[1];
+    }
+
+    for (let i = 0; i < names.length; i++) {
+        const name = names[i];
         const expected = SCRIPT_HASHES[name];
-        const r = await sh('sha256sum ' + shellQuote(dir + '/' + name) + ' 2>/dev/null', 8000);
-        const got = String(r.output || "").trim().split(/\s+/)[0] || "";
+        const got = gotMap[name] || "";
         if (got !== expected) {
             throw new Error(
                 "脚本校验失败：" + name + "\n" +
@@ -343,18 +311,41 @@ const BILI_HOSTS = [
 ];
 
 /**
+ * 简易 URL 拆解：只用正则，不依赖运行时是否提供标准 URL 类。
+ * （Operit 的插件运行时里没有 URL，之前用 new URL() 会抛错，
+ *  导致所有链接被当成「认不出这个来源」，抖音/B站短链全部失效。）
+ * 返回 { protocol, hostname }，解析不了返回 null。
+ */
+function urlParts(raw) {
+    const s = String(raw || "").trim();
+    const m = s.match(/^(https?):\/\/([^\/\\\s"'<>?#]+)/i);
+    if (!m) return null;
+    let authority = m[2];
+    // 去掉 userinfo：https://douyin.com@evil.com 的真实 host 是 evil.com
+    const at = authority.lastIndexOf("@");
+    if (at >= 0) authority = authority.slice(at + 1);
+    let host = authority;
+    // 去掉端口
+    const colon = host.lastIndexOf(":");
+    if (colon >= 0 && /^\d+$/.test(host.slice(colon + 1))) {
+        host = host.slice(0, colon);
+    }
+    host = host.toLowerCase().replace(/\.$/, "");
+    if (!host) return null;
+    return { protocol: m[1].toLowerCase() + ":", hostname: host };
+}
+
+/**
  * 取出文本里第一个 http(s) URL 的 host。
- * 用 URL 解析而不是正则抠串，避免 "attacker.com/douyin.com" 这种绕过。
+ * 用 host 精确匹配（而不是「文本里含 douyin.com 就算」），
+ * 避免 attacker.com/douyin.com 这种绕过。
  * 解析不了就返回空串。
  */
 function firstUrlHost(text) {
     const m = String(text || "").match(/https?:\/\/[^\s"'<>]+/i);
     if (!m) return "";
-    try {
-        return new URL(m[0]).hostname.toLowerCase();
-    } catch (e) {
-        return "";
-    }
+    const u = urlParts(m[0]);
+    return u ? u.hostname : "";
 }
 
 /**
@@ -453,161 +444,163 @@ async function watchScreen(params, log) {
     const shotDir = "/sdcard/Download/vprobe_shots/shots_" + stamp;
     pushLog("截图目录: " + shotDir);
 
-    const mk = await sh('mkdir -p "' + shotDir + '"', 10000);
-    pushLog("mkdir exit=" + mk.exitCode + " out=" + String(mk.output).slice(0, 200));
+    // 不管成功还是中途抛错（包括 findScriptDir 的查找/校验失败），
+    // 都清掉本轮自己的临时截图目录，不留原始截图在共享存储。
+    try {
+        const mk = await sh('mkdir -p "' + shotDir + '"', 10000);
+        pushLog("mkdir exit=" + mk.exitCode + " out=" + String(mk.output).slice(0, 200));
 
-    const chk = await sh('ls -d "' + shotDir + '"', 10000);
-    pushLog("检查目录: exit=" + chk.exitCode + " out=" + String(chk.output).slice(0, 200));
+        const chk = await sh('ls -d "' + shotDir + '"', 10000);
+        pushLog("检查目录: exit=" + chk.exitCode + " out=" + String(chk.output).slice(0, 200));
 
-    if (chk.output.indexOf("shots_") < 0) {
-        throw new Error(
-            "创建截图目录失败 | mkdir exit=" + mk.exitCode + " out=[" + mk.output + "]" +
-            " | chk exit=" + chk.exitCode + " out=[" + chk.output + "]"
-        );
-    }
-    pushLog("开始观察 " + duration + "s，间隔 " + interval + "s");
-
-    const started = Date.now();
-    let idx = 0;
-
-    // 一开始就把日志文件建好，后续每步追加
-    const logFile = "/tmp/watch_debug.log";
-    const flushLog = async function () {
-        try {
-            await toolCall("write_file", { path: logFile, content: innerLogs.join("\n") });
-        } catch (e) {
-            // 忽略
+        if (chk.output.indexOf("shots_") < 0) {
+            throw new Error(
+                "创建截图目录失败 | mkdir exit=" + mk.exitCode + " out=[" + mk.output + "]" +
+                " | chk exit=" + chk.exitCode + " out=[" + chk.output + "]"
+            );
         }
-    };
-    await flushLog();
+        pushLog("开始观察 " + duration + "s，间隔 " + interval + "s");
 
-    while (true) {
-        const elapsed = (Date.now() - started) / 1000;
-        if (elapsed >= duration) break;
-        if (idx >= maxShots) {
-            log("达到最大张数 " + maxShots + "，提前结束");
-            break;
-        }
+        const started = Date.now();
+        let idx = 0;
 
-        let shotPath = "";
-        try {
-            const shot = await toolCall("capture_screenshot", {});
-            pushLog("  raw type=" + typeof shot + " val=" + JSON.stringify(shot).slice(0, 300));
-            shotPath = unwrapText(shot);
-            pushLog("  parsed=" + shotPath.slice(0, 200));
-
-            // 返回值可能是 JSON 或纯路径，兜底从对象里抠
-            if (!shotPath || shotPath.indexOf("/") !== 0) {
-                let bag = shot;
-                if (bag && bag.data && typeof bag.data === "object") bag = bag.data;
-                if (bag && typeof bag === "object") {
-                    shotPath = String(bag.file_path || bag.path || bag.value || "");
-                }
+        // 一开始就把日志文件建好，后续每步追加
+        const logFile = "/tmp/watch_debug.log";
+        const flushLog = async function () {
+            try {
+                await toolCall("write_file", { path: logFile, content: innerLogs.join("\n") });
+            } catch (e) {
+                // 忽略
             }
-        } catch (e) {
-            pushLog("  第 " + idx + " 张截屏失败: " + reasonOf(e));
-            await sleep(interval * 1000);
+        };
+        await flushLog();
+
+        while (true) {
+            const elapsed = (Date.now() - started) / 1000;
+            if (elapsed >= duration) break;
+            if (idx >= maxShots) {
+                log("达到最大张数 " + maxShots + "，提前结束");
+                break;
+            }
+
+            let shotPath = "";
+            try {
+                const shot = await toolCall("capture_screenshot", {});
+                pushLog("  raw type=" + typeof shot + " val=" + JSON.stringify(shot).slice(0, 300));
+                shotPath = unwrapText(shot);
+                pushLog("  parsed=" + shotPath.slice(0, 200));
+
+                // 返回值可能是 JSON 或纯路径，兜底从对象里抠
+                if (!shotPath || shotPath.indexOf("/") !== 0) {
+                    let bag = shot;
+                    if (bag && bag.data && typeof bag.data === "object") bag = bag.data;
+                    if (bag && typeof bag === "object") {
+                        shotPath = String(bag.file_path || bag.path || bag.value || "");
+                    }
+                }
+            } catch (e) {
+                pushLog("  第 " + idx + " 张截屏失败: " + reasonOf(e));
+                await sleep(interval * 1000);
+                idx++;
+                continue;
+            }
+
+            if (!shotPath || shotPath.indexOf("/") !== 0) {
+                pushLog("  第 " + idx + " 张没路径");
+                await sleep(interval * 1000);
+                idx++;
+                continue;
+            }
+
+            // 复制到自己的目录（原文件会被宿主清理）
+            // 注意：capture_screenshot 返回的是 VFS 路径，proot 里看不到，
+            // 必须用 copy_file 工具复制，不能用 shell 的 cp。
+            const targetVfs = shotDirVfs + "/g" + String(idx).padStart(3, "0") + ".png";
+            const target = shotDir + "/g" + String(idx).padStart(3, "0") + ".png";
+
+            let copied = false;
+            try {
+                await toolCall("copy_file", {
+                    source: shotPath,
+                    destination: targetVfs,
+                });
+            } catch (e) {
+                pushLog("  copy_file 抛错: " + reasonOf(e));
+            }
+
+            // 用 shell 验证文件真的落地了
+            const verify = await sh('test -s "' + target + '" && echo YES || echo NO', 5000);
+            if (verify.output.indexOf("YES") >= 0) {
+                copied = true;
+                pushLog("  第 " + idx + " 张 OK");
+            } else {
+                pushLog("  第 " + idx + " 张复制失败");
+            }
+
             idx++;
-            continue;
+            await flushLog();
+            await sleep(interval * 1000);
         }
 
-        if (!shotPath || shotPath.indexOf("/") !== 0) {
-            pushLog("  第 " + idx + " 张没路径");
-            await sleep(interval * 1000);
-            idx++;
-            continue;
-        }
+        pushLog("共截 " + idx + " 张，交给变化检测");
 
-        // 复制到自己的目录（原文件会被宿主清理）
-        // 注意：capture_screenshot 返回的是 VFS 路径，proot 里看不到，
-        // 必须用 copy_file 工具复制，不能用 shell 的 cp。
-        const targetVfs = shotDirVfs + "/g" + String(idx).padStart(3, "0") + ".png";
-        const target = shotDir + "/g" + String(idx).padStart(3, "0") + ".png";
-
-        let copied = false;
+        // 把日志落盘，方便排查（出错时也能看到）
         try {
-            await toolCall("copy_file", {
-                source: shotPath,
-                destination: targetVfs,
+            await toolCall("write_file", {
+                path: "/sdcard/Download/vprobe_shots/last_watch.log",
+                content: innerLogs.join("\n"),
             });
         } catch (e) {
-            pushLog("  copy_file 抛错: " + reasonOf(e));
+            // 写日志失败不影响主流程
         }
 
-        // 用 shell 验证文件真的落地了
-        const verify = await sh('test -s "' + target + '" && echo YES || echo NO', 5000);
-        if (verify.output.indexOf("YES") >= 0) {
-            copied = true;
-            pushLog("  第 " + idx + " 张 OK");
-        } else {
-            pushLog("  第 " + idx + " 张复制失败");
+        if (idx === 0) {
+            throw new Error("一张都没截到 | " + innerLogs.join(" ;; "));
         }
 
-        idx++;
-        await flushLog();
-        await sleep(interval * 1000);
-    }
+        // 交给 screencap.sh 做筛选和拼图
+        // 注意：shotDir 是 VFS 路径，脚本里要换成物理路径
+        const scriptDir = await findScriptDir();
+        const outFile = "/sdcard/Download/vprobe_out/screen_" + stamp + ".jpg";
 
-    pushLog("共截 " + idx + " 张，交给变化检测");
+        let cmd =
+            'bash ' + shellQuote(scriptDir + '/screencap.sh') + ' ' + shellQuote(shotDir) +
+            ' --grid ' + shellQuote(safeGrid(params.grid, "3x3")) +
+            ' --out ' + shellQuote(outFile) +
+            ' --json';
 
-    // 把日志落盘，方便排查（出错时也能看到）
-    try {
-        await toolCall("write_file", {
-            path: "/sdcard/Download/vprobe_shots/last_watch.log",
-            content: innerLogs.join("\n"),
-        });
-    } catch (e) {
-        // 写日志失败不影响主流程
-    }
-
-    if (idx === 0) {
-        throw new Error("一张都没截到 | " + innerLogs.join(" ;; "));
-    }
-
-    // 交给 screencap.sh 做筛选和拼图
-    // 注意：shotDir 是 VFS 路径，脚本里要换成物理路径
-    const scriptDir = await findScriptDir();
-    const outFile = "/sdcard/Download/vprobe_out/screen_" + stamp + ".jpg";
-
-    let cmd =
-        'cd ' + shellQuote(scriptDir) +
-        ' && bash screencap.sh ' + shellQuote(shotDir) +
-        ' --grid ' + shellQuote(safeGrid(params.grid, "3x3")) +
-        ' --out ' + shellQuote(outFile) +
-        ' --json';
-
-    if (params.tile !== undefined && params.tile !== null && params.tile !== "") {
-        const tileArg = safeNumber(params.tile, null);
-        if (tileArg !== null) {
-            cmd += ' --tile ' + Math.round(tileArg);
+        if (params.tile !== undefined && params.tile !== null && params.tile !== "") {
+            const tileArg = safeNumber(params.tile, null);
+            if (tileArg !== null) {
+                cmd += ' --tile ' + Math.round(tileArg);
+            }
         }
-    }
-    if (params.threshold !== undefined && params.threshold !== null && params.threshold !== "") {
-        const thArg = safeNumber(params.threshold, null);
-        if (thArg !== null) {
-            cmd += ' --threshold ' + Math.round(thArg);
+        if (params.threshold !== undefined && params.threshold !== null && params.threshold !== "") {
+            const thArg = safeNumber(params.threshold, null);
+            if (thArg !== null) {
+                cmd += ' --threshold ' + Math.round(thArg);
+            }
         }
+
+        log("执行: " + cmd);
+
+        const run = await sh(cmd, 180000);
+        log(run.output);
+
+        const jsonMatch = run.output.match(/\{[\s\S]*"ok"[\s\S]*\}/);
+        if (!jsonMatch) {
+            throw new Error("筛选失败 | logs=" + innerLogs.join(" ;; ") + " | out=" + run.output.slice(0, 300));
+        }
+
+        const result = JSON.parse(jsonMatch[0]);
+        if (!result.ok) {
+            throw new Error("筛选失败");
+        }
+
+        return result;
+    } finally {
+        await sh('rm -rf ' + shellQuote(shotDir), 10000);
     }
-
-    log("执行: " + cmd);
-
-    const run = await sh(cmd, 180000);
-    log(run.output);
-
-    // 清理截图
-    await sh('rm -rf ' + shellQuote(shotDir), 10000);
-
-    const jsonMatch = run.output.match(/\{[\s\S]*"ok"[\s\S]*\}/);
-    if (!jsonMatch) {
-        throw new Error("筛选失败 | logs=" + innerLogs.join(" ;; ") + " | out=" + run.output.slice(0, 300));
-    }
-
-    const result = JSON.parse(jsonMatch[0]);
-    if (!result.ok) {
-        throw new Error("筛选失败");
-    }
-
-    return result;
 }
 
 // ---------------------------------------------------------------- 抖音解析
@@ -626,10 +619,8 @@ async function resolveDouyin(input, log) {
     }
     const shortUrl = urlMatch[0];
 
-    let parsed;
-    try {
-        parsed = new URL(shortUrl);
-    } catch (e) {
+    const parsed = urlParts(shortUrl);
+    if (!parsed) {
         throw new Error("链接格式不合法：" + shortUrl.slice(0, 120));
     }
     if (parsed.protocol !== "https:") {
@@ -661,12 +652,11 @@ async function resolveDouyin(input, log) {
     });
     const landed = unwrapText(landedRaw);
 
-    let landedHost = "";
-    try {
-        landedHost = new URL(landed).hostname.toLowerCase();
-    } catch (e) {
+    const landedParts = urlParts(landed);
+    if (!landedParts) {
         throw new Error("读不到跳转后的地址：" + landed.slice(0, 120));
     }
+    const landedHost = landedParts.hostname;
     if (!hostAllowed(landedHost, DOUYIN_HOSTS)) {
         throw new Error(
             "链接跳转到了非抖音站点，已中止。\n" +
@@ -761,12 +751,9 @@ async function resolveDouyin(input, log) {
     for (let i = 0; i < detail.urls.length; i++) {
         const candidate = String(detail.urls[i] || "");
         if (!/^https:\/\//i.test(candidate)) continue;
-        let h = "";
-        try {
-            h = new URL(candidate).hostname.toLowerCase();
-        } catch (e) {
-            continue;
-        }
+        const cu = urlParts(candidate);
+        if (!cu) continue;
+        const h = cu.hostname;
         if (hostAllowed(h, DOUYIN_HOSTS) || hostAllowed(h, DOUYIN_CDN_HOSTS)) {
             playUrl = candidate;
             break;
@@ -880,12 +867,11 @@ async function expandBilibiliShort(input, log) {
 
     // 域名校验：只允许 B站自己的短链域名。
     // 不做这一步的话，任何站点都能被当成「B站短链」去请求。
-    let host = "";
-    try {
-        host = new URL(url).hostname.toLowerCase();
-    } catch (e) {
+    const u = urlParts(url);
+    if (!u) {
         throw new Error("链接格式不合法：" + url.slice(0, 120));
     }
+    const host = u.hostname;
     if (!hostAllowed(host, BILI_HOSTS)) {
         throw new Error(
             "这不是 B站的链接：" + host + "\n" +
@@ -941,12 +927,11 @@ async function runCleanup(days, log) {
     const dn = Number(days);
     const d = (isNaN(dn) || dn < 0) ? 3 : dn;
 
-    // 全部走 shellQuote：scriptDir 可能来自 VPROBE_DIR（用户自定义），
-    // 以前这里是双引号裸拼。
+    // 全部走 shellQuote。
     // cache-days 单独算：只在 d>0 时才比 d 小，d=0 时也是 0（全清）。
     const cacheDays = d === 0 ? 0 : Math.max(0, d - 2);
-    let cmd = 'cd ' + shellQuote(scriptDir) + ' && bash cleanup.sh --run --days ' + d +
-              ' --cache-days ' + cacheDays + ' --json';
+    let cmd = 'bash ' + shellQuote(scriptDir + '/cleanup.sh') +
+              ' --run --days ' + d + ' --cache-days ' + cacheDays + ' --json';
 
     log("清理: " + cmd);
 
@@ -1081,8 +1066,7 @@ async function probe(params) {
     }
 
     // 拼命令 —— 所有用户输入一律走 shellQuote / safeXxx，杜绝注入
-    let cmd = 'cd ' + shellQuote(scriptDir) +
-              ' && bash vprobe.sh ' + shellQuote(target) + ' --json';
+    let cmd = 'bash ' + shellQuote(scriptDir + '/vprobe.sh') + ' ' + shellQuote(target) + ' --json';
 
     const gridArg = safeGrid(bag.grid, null);
     if (gridArg) {
