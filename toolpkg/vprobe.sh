@@ -49,6 +49,8 @@ QUALITY=2
 JSON_OUT=0
 DEDUP=1
 DUP_THRESHOLD=10
+DEDUP_RELAX=1
+RELAX_USED=0
 
 VIDEO=""
 
@@ -71,6 +73,12 @@ to_seconds() {
     else
         echo "$t"
     fi
+}
+
+# 把任意字符串转成能安全放进 JSON 双引号里的形态。
+# 路径里可能有反斜杠、双引号，直接拼会把 JSON 弄坏。
+json_escape() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\012\015\011' '   '
 }
 
 while [ $# -gt 0 ]; do
@@ -445,16 +453,16 @@ fi
 
 # ---------------------------------------------------------------- 抽帧
 
-# 先抽「候选帧」：数量是目标格数的 2 倍，给去重留出挑选余地。
-# 如果去重后不够，再降级用 1 倍重新走一遍。
+# 两个候选池：
+#   A 池 = 选帧阶段算出的关键点（TIMES_FILE，正好 N 个，已含变化点吸附）
+#   B 池 = 等间隔细密点（2 倍密度），只在 A 池因去重掉帧时用来补空
+#
+# 关键修复：以前这里直接 gen_candidates 生成纯等间隔点，
+# 把选帧阶段辛苦算出的变化点整个丢掉，HOW 里报的「N/M 帧吸到」纯属空话。
 CANDIDATE_FACTOR="${CANDIDATE_FACTOR:-2}"
 CAND_N=$(( N * CANDIDATE_FACTOR ))
 if [ "$CAND_N" -gt 128 ]; then CAND_N=128; fi
 
-FRAME_LIST="$TMP_DIR/framelist.txt"
-: > "$FRAME_LIST"
-
-# 生成候选时间点：在等间隔骨架上再细分一层
 gen_candidates() {
     local count="$1"
     awk -v n="$count" -v s="$START" -v e="$END" 'BEGIN {
@@ -463,26 +471,60 @@ gen_candidates() {
     }'
 }
 
-IDX=0
-while read -r T; do
-    NAME=$(printf "c%03d" "$IDX")
-    SEEK=$(awk -v t="$T" 'BEGIN{ if (t < 0) t = 0; printf "%.3f", t }')
+# 名 → 时间 的对照表，后面标注时间码要用
+TIME_MAP="$TMP_DIR/time_map.txt"
+: > "$TIME_MAP"
 
-    GOT=0
+FRAME_LIST="$TMP_DIR/framelist.txt"
+: > "$FRAME_LIST"
+
+# 抽一帧，成功就写进 FRAME_LIST，返回 0/1
+grab_frame() {
+    local name="$1"
+    local t="$2"
+    local seek got=0 adj seeka
+
+    seek=$(awk -v v="$t" 'BEGIN{ if (v < 0) v = 0; printf "%.3f", v }')
+    # 关键帧附近抽不到时往前退一点重试（有些容器 seek 精度差）
     for adj in 0 0.3 0.6 1.0; do
-        SEEKA=$(awk -v t="$SEEK" -v a="$adj" 'BEGIN{ x = t - a; if (x < 0) x = 0; printf "%.3f", x }')
-        ffmpeg -y -loglevel error -ss "$SEEKA" -i "$VIDEO" \
+        seeka=$(awk -v v="$seek" -v a="$adj" 'BEGIN{ x = v - a; if (x < 0) x = 0; printf "%.3f", x }')
+        ffmpeg -y -loglevel error -ss "$seeka" -i "$VIDEO" \
             -frames:v 1 -vf "format=yuvj420p" -q:v "$QUALITY" \
-            "$TMP_DIR/$NAME.jpg" 2>/dev/null || true
-        if [ -f "$TMP_DIR/$NAME.jpg" ] && [ -s "$TMP_DIR/$NAME.jpg" ]; then
-            GOT=1
+            "$TMP_DIR/$name.jpg" 2>/dev/null || true
+        if [ -f "$TMP_DIR/$name.jpg" ] && [ -s "$TMP_DIR/$name.jpg" ]; then
+            got=1
             break
         fi
     done
 
-    if [ "$GOT" -eq 1 ]; then
-        echo "$NAME" >> "$FRAME_LIST"
+    if [ "$got" -eq 1 ]; then
+        echo "$name" >> "$FRAME_LIST"
+        printf '%s %s\n' "$name" "$t" >> "$TIME_MAP"
+        return 0
     fi
+    return 1
+}
+
+# A 池：选帧阶段算出的关键点，正好 N 个
+# 注意：set -e 下函数返回非零会直接终止脚本，
+# 所以 grab_frame 的返回值必须用 `|| true` 兜住。
+A_COUNT=0
+IDX=0
+while read -r T; do
+    [ -n "$T" ] || continue
+    NAME=$(printf "a%03d" "$IDX")
+    if grab_frame "$NAME" "$T"; then
+        A_COUNT=$(( A_COUNT + 1 ))
+    fi
+    IDX=$(( IDX + 1 ))
+done < "$TIMES_FILE"
+
+# B 池：等间隔细密点，只在 A 池被去重掉帧时用来补空
+IDX=0
+while read -r T; do
+    [ -n "$T" ] || continue
+    NAME=$(printf "b%03d" "$IDX")
+    grab_frame "$NAME" "$T" || true
     IDX=$(( IDX + 1 ))
 done < <(gen_candidates "$CAND_N")
 
@@ -539,14 +581,17 @@ hash_distance() {
 SELECTED_LIST="$TMP_DIR/selected.txt"
 : > "$SELECTED_LIST"
 
+# 顺序很重要：先吃 A 池（选帧阶段算出的关键点），A 池不够再用 B 池补。
+# 这样吸附到变化点的那几帧一定进最终结果，不会被等间隔点挤掉。
 if [ "$DEDUP" -eq 1 ]; then
-    # 贪心挑选：按时间顺序走一遍，和已选的任一帧太像就跳过。
-    # 因为候选是 2 倍密度，跳过重复帧后仍然能铺满时间轴。
     declare -a SEL_HASHES=()
     declare -a SEL_NAMES=()
     DROPPED=0
 
+    # ---- 第一轮：只吃 A 池 ----
     while read -r NAME; do
+        case "$NAME" in a*) ;; *) continue ;; esac
+        [ -f "$TMP_DIR/$NAME.jpg" ] || continue
         H=$(frame_hash "$TMP_DIR/$NAME.jpg")
         IS_DUP=0
         for OLD in "${SEL_HASHES[@]}"; do
@@ -564,9 +609,67 @@ if [ "$DEDUP" -eq 1 ]; then
         fi
     done < "$FRAME_LIST"
 
+    # ---- 第二轮：A 池不够 N 个，用 B 池补空 ----
+    if [ "${#SEL_NAMES[@]}" -lt "$N" ]; then
+        while read -r NAME; do
+            case "$NAME" in b*) ;; *) continue ;; esac
+            [ "${#SEL_NAMES[@]}" -ge "$N" ] && break
+            [ -f "$TMP_DIR/$NAME.jpg" ] || continue
+            H=$(frame_hash "$TMP_DIR/$NAME.jpg")
+            IS_DUP=0
+            for OLD in "${SEL_HASHES[@]}"; do
+                D=$(hash_distance "$H" "$OLD")
+                if [ "$D" -le "$DUP_THRESHOLD" ]; then
+                    IS_DUP=1
+                    break
+                fi
+            done
+            if [ "$IS_DUP" -eq 0 ]; then
+                SEL_NAMES+=("$NAME")
+                SEL_HASHES+=("$H")
+            else
+                DROPPED=$(( DROPPED + 1 ))
+            fi
+        done < "$FRAME_LIST"
+    fi
+
     UNIQUE_COUNT=${#SEL_NAMES[@]}
 
-    # 去重后太多：均匀抽稀到 N 个
+    # ---- 第三轮：去重太狠，帧数不够 ----
+    # 纯色/静止画面（比如固定机位、纯背景）会被 dHash 判成全部重复，
+    # 结果只剩 1 帧，网格被重复帧填满，等于没看。
+    # 这时候逐步放宽阈值重选，宁可接受相似帧也要把网格铺满。
+    if [ "$UNIQUE_COUNT" -lt "$N" ] && [ "$DEDUP_RELAX" -eq 1 ]; then
+        for th in $(( DUP_THRESHOLD / 2 )) $(( DUP_THRESHOLD / 4 )) 0; do
+            [ "$UNIQUE_COUNT" -ge "$N" ] && break
+            SEL_NAMES=()
+            SEL_HASHES=()
+            while read -r NAME; do
+                [ "${#SEL_NAMES[@]}" -ge "$N" ] && break
+                [ -f "$TMP_DIR/$NAME.jpg" ] || continue
+                H=$(frame_hash "$TMP_DIR/$NAME.jpg")
+                IS_DUP=0
+                for OLD in "${SEL_HASHES[@]}"; do
+                    D=$(hash_distance "$H" "$OLD")
+                    if [ "$D" -le "$th" ]; then
+                        IS_DUP=1
+                        break
+                    fi
+                done
+                if [ "$IS_DUP" -eq 0 ]; then
+                    SEL_NAMES+=("$NAME")
+                    SEL_HASHES+=("$H")
+                fi
+            done < "$FRAME_LIST"
+            UNIQUE_COUNT=${#SEL_NAMES[@]}
+            RELAX_USED=$th
+        done
+        if [ "$UNIQUE_COUNT" -lt "$N" ]; then
+            HOW="$HOW；画面重复度高，放宽去重到 ${RELAX_USED}"
+        fi
+    fi
+
+    # 还是太多：按顺序均匀抽稀到 N 个
     if [ "$UNIQUE_COUNT" -gt "$N" ]; then
         for (( k = 0; k < N; k++ )); do
             idx=$(awk -v k="$k" -v u="$UNIQUE_COUNT" -v n="$N" 'BEGIN{ printf "%d", (k * u) / n }')
@@ -578,44 +681,44 @@ if [ "$DEDUP" -eq 1 ]; then
         done
     fi
 else
-    # 不去重：从候选里均匀取 N 个
-    for (( k = 0; k < N; k++ )); do
-        idx=$(awk -v k="$k" -v u="$FRAME_COUNT" -v n="$N" 'BEGIN{ printf "%d", (k * u) / n }')
-        sed -n "$((idx + 1))p" "$FRAME_LIST" >> "$SELECTED_LIST"
-    done
+    # 不去重：A 池优先，不够再从 B 池补
+    while read -r NAME; do
+        case "$NAME" in a*) echo "$NAME" >> "$SELECTED_LIST" ;; esac
+    done < "$FRAME_LIST"
+    while read -r NAME; do
+        case "$NAME" in b*) ;; *) continue ;; esac
+        [ "$(wc -l < "$SELECTED_LIST" | tr -d ' ')" -ge "$N" ] && break
+        echo "$NAME" >> "$SELECTED_LIST"
+    done < "$FRAME_LIST"
 fi
 
-# 用选中的帧替换列表，并按顺序重命名成 f00/f01/...
-# 同时记录每帧的实际时间点（时间戳标注要用）
+# 按时间排序后重命名成 f00/f01/...，同时记录每帧时间点
+SORTED_LIST="$TMP_DIR/sorted.txt"
+: > "$SORTED_LIST"
+while read -r NAME; do
+    T=$(awk -v n="$NAME" '$1 == n { print $2; exit }' "$TIME_MAP")
+    printf '%s %s\n' "${T:-0}" "$NAME" >> "$SORTED_LIST"
+done < "$SELECTED_LIST"
+sort -n -k1,1 "$SORTED_LIST" -o "$SORTED_LIST"
+
 FINAL_LIST="$TMP_DIR/final.txt"
 FINAL_TIMES="$TMP_DIR/final_times.txt"
 : > "$FINAL_LIST"
 : > "$FINAL_TIMES"
 
-# 候选时间点表：候选名 → 时间
-CAND_TIMES="$TMP_DIR/cand_times.txt"
-: > "$CAND_TIMES"
-IDX=0
-while read -r T; do
-    printf "c%03d %s\n" "$IDX" "$T" >> "$CAND_TIMES"
-    IDX=$(( IDX + 1 ))
-done < <(gen_candidates "$CAND_N")
-
 FINAL_IDX=0
-while read -r NAME; do
+while read -r T NAME; do
+    [ -n "$NAME" ] || continue
     FNAME=$(printf "f%02d" "$FINAL_IDX")
     mv "$TMP_DIR/$NAME.jpg" "$TMP_DIR/$FNAME.jpg" 2>/dev/null || cp "$TMP_DIR/$NAME.jpg" "$TMP_DIR/$FNAME.jpg"
     echo "$FNAME" >> "$FINAL_LIST"
-
-    # 找这一帧对应的时间点
-    RT=$(awk -v n="$NAME" '$1 == n { print $2; exit }' "$CAND_TIMES")
-    echo "${RT:-0}" >> "$FINAL_TIMES"
+    echo "${T:-0}" >> "$FINAL_TIMES"
 
     if [ "$WANT_FRAMES" -eq 1 ]; then
         cp "$TMP_DIR/$FNAME.jpg" "$FRAMES_DIR/$FNAME.jpg"
     fi
     FINAL_IDX=$(( FINAL_IDX + 1 ))
-done < "$SELECTED_LIST"
+done < "$SORTED_LIST"
 
 cp "$FINAL_LIST" "$FRAME_LIST"
 cp "$FINAL_TIMES" "$TIMES_FILE"
@@ -625,13 +728,18 @@ FRAME_COUNT=$(wc -l < "$FRAME_LIST" | tr -d ' ')
 # ---------------------------------------------------------------- 时间戳标注
 
 if [ "$WANT_STAMPS" -eq 1 ]; then
-    FONT=$(find /usr/share/fonts -name 'DejaVuSans-Bold.ttf' 2>/dev/null | head -1 || true)
-    if [ -z "$FONT" ]; then
-        # 优先找中文字体（系统里没有 DejaVu 时用这个）
-        FONT=$(find /usr/share/fonts -name 'cjk.ttf' 2>/dev/null | head -1)
-    fi
-    if [ -z "$FONT" ]; then
-        FONT=$(find /usr/share/fonts -name '*.ttf' 2>/dev/null | head -1)
+    # 字体可能一个都没有（精简的 proot 里 /usr/share/fonts 根本不存在）。
+    # 注意：set -e 下 `find 不存在的目录` 会返回非零并直接终止脚本，
+    # 所以每一处 find 都必须带 || true，否则没装字体的设备会整条链路静默失败。
+    FONT=""
+    if [ -d /usr/share/fonts ]; then
+        FONT=$(find /usr/share/fonts -name 'DejaVuSans-Bold.ttf' 2>/dev/null | head -1 || true)
+        if [ -z "$FONT" ]; then
+            FONT=$(find /usr/share/fonts -name 'cjk.ttf' 2>/dev/null | head -1 || true)
+        fi
+        if [ -z "$FONT" ]; then
+            FONT=$(find /usr/share/fonts -name '*.ttf' 2>/dev/null | head -1 || true)
+        fi
     fi
 
     if [ -n "$FONT" ]; then
@@ -658,13 +766,45 @@ fi
 
 SHEET="$OUT_DIR/sheet.jpg"
 
-# 网格自适应：让格子正好填满，避免右下留黑块。
-# 帧数除不尽原网格时，挑一个能整除的列数（8 帧 → 4x2，比 3x3 好）；
-# 实在除不开（比如 7 帧）就把最后一帧重复填满。
+# 网格自适应：让格子正好填满，避免右下留黑块或重复画面。
+#
+# 优先级：
+#   1. 帧数正好等于用户要的格数 → 按用户网格排
+#   2. 帧数少 → 挑能整除的列数（8 帧 → 4x2，7 帧 → 7x1 竖排）
+#   3. 实在除不开 → 重复最后一帧补齐（这是最后的兜底）
+#
+# 早期版本直接重复填充，导致纯色视频只有 1 帧却拼出 4 格同样的图，
+# 模型会以为画面一直没变。现在先尽量用真实帧铺满。
 FIT_COLS=$COLS
 FIT_ROWS=$ROWS
 
-if [ $(( FRAME_COUNT % COLS )) -ne 0 ]; then
+# 帧数少于格数时，别硬撑用户网格，改成紧凑排布
+if [ "$FRAME_COUNT" -lt "$N" ]; then
+    if [ "$FRAME_COUNT" -le 3 ]; then
+        # 1-3 帧竖排，不复制
+        FIT_COLS=1
+        FIT_ROWS=$FRAME_COUNT
+    else
+        # 找最大的能整除的列数（不超过用户列数）
+        BEST_C=0
+        for c in $COLS 6 5 4 3 2; do
+            [ "$c" -le "$COLS" ] || continue
+            if [ "$FRAME_COUNT" -ge "$c" ] && [ $(( FRAME_COUNT % c )) -eq 0 ]; then
+                BEST_C=$c
+                break
+            fi
+        done
+        if [ "$BEST_C" -gt 0 ]; then
+            FIT_COLS=$BEST_C
+            FIT_ROWS=$(( FRAME_COUNT / BEST_C ))
+        else
+            # 质数帧数（7、11…）→ 竖排，不复制
+            FIT_COLS=1
+            FIT_ROWS=$FRAME_COUNT
+        fi
+    fi
+elif [ $(( FRAME_COUNT % COLS )) -ne 0 ]; then
+    # 帧数够但除不尽：挑能整除的列数
     for c in $COLS 4 5 6 3 2; do
         if [ "$FRAME_COUNT" -ge "$c" ] && [ $(( FRAME_COUNT % c )) -eq 0 ]; then
             FIT_COLS=$c
@@ -674,6 +814,7 @@ if [ $(( FRAME_COUNT % COLS )) -ne 0 ]; then
     done
 fi
 
+# 最后兜底：还是除不开就重复补齐（这种情况应该很少了）
 if [ $(( FRAME_COUNT % FIT_COLS )) -ne 0 ]; then
     FIT_ROWS=$(( (FRAME_COUNT + FIT_COLS - 1) / FIT_COLS ))
     NEED=$(( FIT_ROWS * FIT_COLS - FRAME_COUNT ))
@@ -682,6 +823,7 @@ if [ $(( FRAME_COUNT % FIT_COLS )) -ne 0 ]; then
         cp "$TMP_DIR/f$(printf '%02d' "$LAST").jpg" "$TMP_DIR/f$(printf '%02d' "$FRAME_COUNT").jpg"
         FRAME_COUNT=$(( FRAME_COUNT + 1 ))
     done
+    HOW="$HOW；末尾 ${NEED} 格重复填充"
 fi
 
 ffmpeg -y -loglevel error -i "$TMP_DIR/f%02d.jpg" \
@@ -710,6 +852,17 @@ fi
 
 # ---------------------------------------------------------------- 清理
 
+# 把每帧的时间点拼成 JSON 数组，输出前先算好（tmp 目录马上要删）
+TIMES_JSON="["
+_first=1
+while read -r T; do
+    [ -n "$T" ] || continue
+    if [ "$_first" -eq 0 ]; then TIMES_JSON="$TIMES_JSON, "; fi
+    _first=0
+    TIMES_JSON="$TIMES_JSON$T"
+done < "$TIMES_FILE"
+TIMES_JSON="$TIMES_JSON]"
+
 rm -rf "$TMP_DIR"
 
 # ---------------------------------------------------------------- 输出
@@ -720,18 +873,19 @@ if [ "$JSON_OUT" -eq 1 ]; then
     cat <<EOF
 {
   "ok": true,
-  "video": "$VIDEO",
+  "video": "$(json_escape "$VIDEO")",
   "duration": $DURATION_INT,
   "range": { "from": $START, "to": $END, "span": $SPAN },
   "grid": "$GRID",
   "frames": $FRAME_COUNT,
   "tile": $TILE,
-  "how": "$HOW",
-  "out_dir": "$OUT_DIR",
-  "sheet": "$SHEET",
-  "subs": "${SUBS:-null}",
-  "stamps_dir": $( [ "$WANT_STAMPS" -eq 1 ] && echo "\"$STAMPS_DIR\"" || echo "null" ),
-  "frames_dir": $( [ "$WANT_FRAMES" -eq 1 ] && echo "\"$FRAMES_DIR\"" || echo "null" )
+  "how": "$(json_escape "$HOW")",
+  "times": $TIMES_JSON,
+  "out_dir": "$(json_escape "$OUT_DIR")",
+  "sheet": "$(json_escape "$SHEET")",
+  "subs": $( [ -n "$SUBS" ] && printf '"%s"' "$(json_escape "$SUBS")" || echo "null" ),
+  "stamps_dir": $( [ "$WANT_STAMPS" -eq 1 ] && printf '"%s"' "$(json_escape "$STAMPS_DIR")" || echo "null" ),
+  "frames_dir": $( [ "$WANT_FRAMES" -eq 1 ] && printf '"%s"' "$(json_escape "$FRAMES_DIR")" || echo "null" )
 }
 EOF
 else

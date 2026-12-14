@@ -73,6 +73,48 @@ OUT_DIR="/sdcard/Download/vprobe_out"
 SHOTS_DIR="/sdcard/Download/vprobe_shots"
 CACHE_DIR="${VPROBE_CACHE:-/tmp/vprobe_cache}"
 
+# 归属判定：靠内容而不是名字，避免误删别人的目录。
+# 我们的产物目录里一定有 sheet.jpg（拼图），这是插件写的。
+# 屏幕模式的产物是 screen_<时间戳>.jpg。
+is_ours_out() {
+    local p="$1"
+    local n
+    n=$(basename "$p")
+
+    if [ -d "$p" ]; then
+        # 只认带 sheet.jpg 的目录 —— 那是本插件独有的产物结构
+        [ -f "$p/sheet.jpg" ] && return 0
+        # 正在写但还没到拼图阶段（有 .tmp 且有帧），也算我们的
+        [ -d "$p/.tmp" ] && [ -f "$p/.tmp/framelist.txt" ] && return 0
+        return 1
+    fi
+
+    case "$n" in
+        screen_*.jpg|screen_*.jpg.meta.json) return 0 ;;
+    esac
+    return 1
+}
+
+is_ours_shot() {
+    local n
+    n=$(basename "$1")
+    case "$n" in
+        shots_*) return 0 ;;
+        last_watch.log) return 0 ;;
+    esac
+    return 1
+}
+
+is_ours_cache() {
+    local n
+    n=$(basename "$1")
+    # 缓存只会有：BV 号 mp4、dy_<id>.mp4、expand.js
+    case "$n" in
+        BV*.mp4|dy_*.mp4|expand.js) return 0 ;;
+    esac
+    return 1
+}
+
 FREED_KB=0
 DELETED=0
 SKIPPED=0
@@ -119,6 +161,11 @@ scan_out() {
         local name
         name=$(basename "$d")
 
+        # 只处理本插件生成的产物目录，其他目录一概不碰
+        if ! is_ours_out "$d"; then
+            continue
+        fi
+
         # 跳过正在跑的
         if is_active "$d"; then
             echo "  跳过（正在使用）: $name"
@@ -149,7 +196,8 @@ scan_out() {
     done
 
     # 顺手清理孤立文件（不在子目录里的散图）
-    for f in "$OUT_DIR"/*.jpg "$OUT_DIR"/*.jpg.meta.json; do
+    # 只认 screen_<时间戳>.jpg，不碰其他任何 jpg
+    for f in "$OUT_DIR"/screen_*.jpg "$OUT_DIR"/screen_*.jpg.meta.json; do
         [ -f "$f" ] || continue
         local age
         age=$(dir_age_seconds "$f")
@@ -179,6 +227,10 @@ scan_shots() {
 
     for d in "$SHOTS_DIR"/*/; do
         [ -d "$d" ] || continue
+        # 只认 shots_<时间戳> 这种本插件建的目录
+        if ! is_ours_shot "$d"; then
+            continue
+        fi
 
         local age
         age=$(dir_age_seconds "$d")
@@ -208,6 +260,10 @@ scan_cache() {
 
     for f in "$CACHE_DIR"/*; do
         [ -f "$f" ] || continue
+        # 只删本插件下载/生成的文件（BV*.mp4 / dy_*.mp4 / expand.js）
+        if ! is_ours_cache "$f"; then
+            continue
+        fi
 
         local age
         age=$(dir_age_seconds "$f")
@@ -245,6 +301,16 @@ echo ""
 if [ "$RUN" -eq 1 ]; then
     find "$OUT_DIR" -maxdepth 1 -type d -empty -delete 2>/dev/null || true
     find "$SHOTS_DIR" -maxdepth 1 -type d -empty -delete 2>/dev/null || true
+fi
+
+# 全清（--days 0）时把空壳目录一起收掉，但只在确认是自己的目录时动手
+if [ "$RUN" -eq 1 ] && [ "$KEEP_DAYS" -eq 0 ]; then
+    if [ -d "$OUT_DIR" ] && [ -z "$(find "$OUT_DIR" -maxdepth 1 -mindepth 1 2>/dev/null | head -1)" ]; then
+        rmdir "$OUT_DIR" 2>/dev/null || true
+    fi
+    if [ -d "$SHOTS_DIR" ] && [ -z "$(find "$SHOTS_DIR" -maxdepth 1 -mindepth 1 2>/dev/null | head -1)" ]; then
+        rmdir "$SHOTS_DIR" 2>/dev/null || true
+    fi
 fi
 
 FREED_MB=$(awk -v k="$FREED_KB" 'BEGIN{printf "%.1f", k/1024}')

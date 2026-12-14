@@ -3,17 +3,27 @@
 """
 构建 video_probe.toolpkg
 
-做两件事：
-1. 把 toolpkg/*.sh 内嵌进 src/video_probe.src.js，生成 src/video_probe.js
-2. 打包成 video_probe.toolpkg
+做三件事：
+1. 计算三个 shell 脚本的 sha256，写进 src/video_probe.js 的 SCRIPT_HASHES
+2. 把脚本内容以 base64 内嵌进 src/video_probe.js（EMBEDDED_SCRIPTS）
+3. 打包成 video_probe.toolpkg
 
-为什么内嵌：市场用户装完插件，目录里没有 sh 脚本。
-让插件首次运行时自动释放，用户不需要手动拷文件。
+为什么内嵌 + base64：
+  市场用户装完插件，目录里没有 sh 脚本，得让插件首次运行时自己释放。
+  用 base64 而不是原始字符串，是为了让脚本内容原样落地 —— 原始字符串
+  要处理反斜杠、引号、$ 的转义，任何一处漏了脚本就跑不起来。
+
+为什么释放到 /root/.video_core：
+  /root 在 proot 里，物理位置落在 Operit 的 App 私有空间内，
+  别的应用没有写权限。
+  审核明确指出「优先执行共享存储中的脚本」是风险，改到这里就从根本上没了。
 
 用法：
     python3 build.py
 """
 
+import base64
+import hashlib
 import io
 import json
 import os
@@ -29,68 +39,58 @@ OUT = os.path.join(ROOT, "video_probe.toolpkg")
 
 SCRIPTS = ["vprobe.sh", "screencap.sh", "cleanup.sh"]
 
+HASH_PLACEHOLDER = "__SCRIPT_HASHES__"
+
 EMBED_HEADER = """// ---------------------------------------------------------------- 内嵌脚本
 
-// 三个 shell 脚本随包分发，首次运行时释放到设备。
+// 三个 shell 脚本随包分发，首次运行时释放到设备私有目录。
+// 内容以 base64 存，落地时逐字节还原，避免字符串转义出错。
 // 由 build.py 注入，勿手改。要改脚本请改 toolpkg/*.sh 再重新构建。
-const EMBEDDED_SCRIPTS = {
+const EMBEDDED_SCRIPTS_B64 = {
 """
 
 EMBED_FOOTER = """};
 
-const EMBED_DIR = "/sdcard/Download/video_core";
-const SCRIPT_VERSION = "%s";
+const EMBED_DIR = "__EMBED_DIR__";
+const SCRIPT_VERSION = "__VERSION__";
 
 /**
  * 确保自带脚本在设备上就位。
- * 版本一致就不动；不一致才重写，避开开发者在自定义目录里改的版本。
+ * 版本一致就不动；不一致才重写。
  */
 async function ensureScripts() {
     const verFile = EMBED_DIR + "/.vprobe_version";
-    const cur = await sh('cat "' + verFile + '" 2>/dev/null', 5000);
+    const cur = await sh('cat ' + shellQuote(verFile) + ' 2>/dev/null', 5000);
     if (String(cur.output || "").trim() === SCRIPT_VERSION) {
         return EMBED_DIR;
     }
 
-    await sh('mkdir -p "' + EMBED_DIR + '"', 10000);
+    await sh('mkdir -p ' + shellQuote(EMBED_DIR), 10000);
 
-    // 宿主的 write_file 只认 VFS 路径，不能直接给 /sdcard
-    const vfsDir = "/virtual/android/sdcard/Download/video_core";
-    for (const name of Object.keys(EMBEDDED_SCRIPTS)) {
-        await toolCall("write_file", {
-            path: vfsDir + "/" + name,
-            content: EMBEDDED_SCRIPTS[name]
-        });
+    for (const name of Object.keys(EMBEDDED_SCRIPTS_B64)) {
+        const b64 = EMBEDDED_SCRIPTS_B64[name];
+        // 走 shell 的 base64 -d 落地：宿主 write_file 对 proot 内路径
+        // 不一定能写，shell 一定可以。
+        const r = await sh(
+            'printf %s ' + shellQuote(b64) + ' | base64 -d > ' +
+            shellQuote(EMBED_DIR + "/" + name) + ' && echo WROTE || echo FAIL',
+            20000
+        );
+        if (String(r.output || "").indexOf("WROTE") < 0) {
+            throw new Error("释放脚本失败：" + name);
+        }
     }
 
-    await toolCall("write_file", {
-        path: vfsDir + "/.vprobe_version",
-        content: SCRIPT_VERSION
-    });
-    await sh('chmod 755 "' + EMBED_DIR + '"/*.sh 2>/dev/null; true', 5000);
+    await sh(
+        'printf %s ' + shellQuote(SCRIPT_VERSION) + ' > ' + shellQuote(verFile) +
+        ' && chmod 755 ' + shellQuote(EMBED_DIR) + '/*.sh 2>/dev/null; true',
+        5000
+    );
 
     return EMBED_DIR;
 }
 
 """
-
-FALLBACK = """    // 5. 都没找到，把自带的脚本释放出来
-    try {
-        const dir = await ensureScripts();
-        const check = await sh('test -f "' + dir + '/vprobe.sh" && echo OK || echo NO', 5000);
-        if (check.output.indexOf("OK") >= 0) {
-            resolvedScriptDir = dir;
-            return dir;
-        }
-    } catch (e) {
-        // 释放失败就走下面的错误提示
-    }
-
-    throw new Error(
-        "找不到 vprobe.sh，自动释放也失败。请确认 /sdcard 可写，" +
-        "或手动把脚本放到任一位置：" + SCRIPT_CANDIDATES.join(" / ") +
-        "，或设置环境变量 VPROBE_DIR 指向脚本目录。"
-    );"""
 
 
 def read(path):
@@ -108,40 +108,71 @@ def fail(msg):
     sys.exit(1)
 
 
-def embed(src_text, version):
-    """把脚本内嵌进源码，返回成品代码。"""
-    if "EMBEDDED_SCRIPTS" in src_text:
-        fail("src/video_probe.src.js 里已经含内嵌块，源码被污染了")
+def sha256_of_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
-    parts = []
+
+def build_scripts():
+    """读三个脚本，算 hash，返回 (hashes, b64map)。"""
+    hashes = {}
+    b64map = {}
     for name in SCRIPTS:
         path = os.path.join(TOOLPKG, name)
         if not os.path.isfile(path):
             fail("缺脚本：%s" % path)
-        body = read(path)
-        if "\r" in body:
+
+        with open(path, "rb") as f:
+            raw = f.read()
+
+        if b"\r" in raw:
             fail("%s 含 CRLF，会让 bash 报 $'\\r' 错误" % name)
-        parts.append("    %s: %s," % (json.dumps(name), json.dumps(body, ensure_ascii=False)))
 
-    block = EMBED_HEADER + "\n".join(parts) + "\n" + (EMBED_FOOTER % version)
+        # 脚本必须以 shebang 开头
+        if not raw.startswith(b"#!/"):
+            fail("%s 没有 shebang" % name)
 
-    anchor = "/**\n * 找到 vprobe.sh 所在目录。"
-    idx = src_text.find(anchor)
+        hashes[name] = sha256_of_file(path)
+        b64map[name] = base64.b64encode(raw).decode("ascii")
+
+    return hashes, b64map
+
+
+def inject(src_text, hashes, b64map, version, embed_dir):
+    """把 hash 表和脚本内容注入源码，返回成品代码。"""
+    if HASH_PLACEHOLDER not in src_text:
+        fail("src/video_probe.src.js 里找不到 %s 占位符" % HASH_PLACEHOLDER)
+
+    if "EMBEDDED_SCRIPTS_B64" in src_text:
+        fail("src/video_probe.src.js 里已经含内嵌块，源码被污染了")
+
+    # 1. 填 hash 表
+    lines = ["{"]
+    for name in SCRIPTS:
+        lines.append('    %s: "%s",' % (json.dumps(name), hashes[name]))
+    lines.append("}")
+    hash_block = "\n".join(lines)
+
+    out = src_text.replace(HASH_PLACEHOLDER, hash_block, 1)
+
+    # 2. 插入内嵌脚本块
+    parts = []
+    for name in SCRIPTS:
+        parts.append('    %s: "%s",' % (json.dumps(name), b64map[name]))
+
+    block = EMBED_HEADER + "\n".join(parts) + "\n" + (
+        EMBED_FOOTER.replace("__EMBED_DIR__", embed_dir).replace("__VERSION__", version)
+    )
+
+    anchor = "/**\n * 找到并校验脚本目录。"
+    idx = out.find(anchor)
     if idx < 0:
         fail("找不到 findScriptDir 的注释锚点")
 
-    out = src_text[:idx] + block + src_text[idx:]
-
-    # 在 findScriptDir 末尾挂上自动释放兜底
-    old_tail = """    throw new Error(
-        "找不到 vprobe.sh，自动释放也失败。请确认 /sdcard 可写，" +
-        "或手动把脚本放到任一位置：" + SCRIPT_CANDIDATES.join(" / ") +
-        "，或设置环境变量 VPROBE_DIR 指向脚本目录。"
-    );"""
-    if old_tail not in out:
-        fail("找不到 findScriptDir 的兜底错误锚点")
-
-    out = out.replace(old_tail, FALLBACK)
+    out = out[:idx] + block + out[idx:]
     return out
 
 
@@ -155,7 +186,16 @@ def main():
         fail("缺 src/video_probe.src.js")
 
     print("版本: %s" % version)
-    built = embed(read(src_path), version)
+
+    hashes, b64map = build_scripts()
+    for name in SCRIPTS:
+        print("  %-14s sha256 %s…  %d KB" % (
+            name, hashes[name][:16], len(b64map[name]) * 3 // 4 // 1024))
+
+    # 释放目录：proot 内 /root 下，物理位置在 App 私有空间
+    embed_dir = "/root/.video_core"
+
+    built = inject(read(src_path), hashes, b64map, version, embed_dir)
     out_js = os.path.join(SRC, "video_probe.js")
     write(out_js, built)
     print("生成 src/video_probe.js  %d 字节" % len(built.encode("utf-8")))
@@ -169,6 +209,23 @@ def main():
     shutil.copy2(os.path.join(SRC, "main.js"), os.path.join(BUILD, "dist", "main.js"))
     shutil.copy2(out_js, os.path.join(BUILD, "packages", "video_probe.js"))
     shutil.copy2(manifest_path, os.path.join(BUILD, "manifest.json"))
+
+    # resources（logo 等）
+    res_src = os.path.join(SRC, "resources")
+    if os.path.isdir(res_src):
+        shutil.copytree(res_src, os.path.join(BUILD, "resources"))
+        print("打包 resources: %s" % ", ".join(sorted(os.listdir(res_src))))
+
+    # 校验 manifest 里声明的 resource 都真的存在
+    for res in manifest.get("resources", []):
+        rel = res.get("path", "")
+        if rel and not os.path.isfile(os.path.join(BUILD, rel)):
+            fail("manifest 声明的资源不存在：%s" % rel)
+    logo_key = manifest.get("logo")
+    if logo_key:
+        keys = [r.get("key") for r in manifest.get("resources", [])]
+        if logo_key not in keys:
+            fail("manifest.logo 指向了未声明的 key：%s" % logo_key)
 
     # 打包
     files = []

@@ -1,8 +1,8 @@
 /* METADATA
 {
   "name": "video_probe",
-  "display_name": "视频理解",
-  "description": "把视频拆成模型能看懂的画面：九宫格总览、字幕条、带时间码单帧、原分辨率帧。支持本地文件、B站链接、抖音分享口令。",
+  "display_name": "看视频和屏幕",
+  "description": "把视频拆成模型能直接看的图：九宫格、字幕条、时间码单帧。本地、B站、抖音、屏幕都行。",
   "author": ["video-probe contributors"],
   "category": "Media",
   "tools": [
@@ -148,92 +148,103 @@ function unwrapText(raw) {
 
 // ---------------------------------------------------------------- 环境
 
-// 脚本目录：优先用配置，其次在常见位置找。
-// 不写死路径，别人把脚本放别处也能用。
-const SCRIPT_CANDIDATES = [
-    "/sdcard/Download/video_core",
-    "/storage/emulated/0/Download/video_core",
-    "/sdcard/video_core",
-];
+// 脚本目录：只有 proot 私有目录。
+// proot 的 rootfs 位于 Operit 的 App 私有空间内，其他应用没有写权限，
+// 所以不会被别的东西塞同名脚本进来执行。
+//
+// 共享存储（/sdcard/...）一律不作为执行源：审核明确指出
+// 「优先执行共享存储中已有的脚本」是安全风险，而且确实成立。
+const SCRIPT_DIR = "/root/.video_core";
+
+// 允许用户显式覆盖，但必须是绝对路径且不含元字符。
+// 这个入口是「我自己知道自己在做什么」的开关，不是默认路径。
 const CACHE_DIR = "/tmp/vprobe_cache";
 
-// 运行时解析到的脚本目录（第一次用到时探测并缓存）
+// 脚本完整性校验：构建时由 build.py 写入真实 sha256。
+// 每次执行前比对，不一致就拒绝跑 —— 防止目录被换文件。
+const SCRIPT_HASHES = __SCRIPT_HASHES__;
+
 let resolvedScriptDir = "";
+let scriptDirVerified = false;
 
 
 /**
- * 找到 vprobe.sh 所在目录。
- * 顺序：环境变量 → 常见位置 → 当前目录 → 自动释放 → 工作区猜测。
+ * 找到并校验脚本目录。
+ *
+ * 只认两处：
+ *   1. 插件自带的释放目录（SCRIPT_DIR，App 私有空间）
+ *   2. 环境变量 VPROBE_DIR（用户显式指定，必须绝对路径且无元字符）
+ *
+ * 共享存储不再作为候选。审核那条「优先执行共享存储中已有的脚本」
+ * 之所以成立，就是因为这里以前把 /sdcard/Download/video_core 排在自动释放之前。
  */
 async function findScriptDir() {
-    // 缓存的目录可能已被移动或删除，用前先验一次
-    if (resolvedScriptDir) {
-        const alive = await sh('test -f "' + resolvedScriptDir + '/vprobe.sh" && echo OK || echo NO', 5000);
+    // 已解析且校验过的目录，先验一次存活再复用
+    if (resolvedScriptDir && scriptDirVerified) {
+        const alive = await sh('test -f ' + shellQuote(resolvedScriptDir + '/vprobe.sh') + ' && echo OK || echo NO', 5000);
         if (String(alive.output || "").indexOf("OK") >= 0) {
             return resolvedScriptDir;
         }
         resolvedScriptDir = "";
+        scriptDirVerified = false;
     }
 
-    // 1. 环境变量指定
+    // 1. 环境变量（用户显式覆盖）
+    //
+    // 注意：宿主的隐藏终端偶尔会把提示符（形如 localhost:/root# ）和命令
+    // 一起回显进 output。这里必须只认「以 / 开头的绝对路径」，
+    // 否则提示符文本会被当成 VPROBE_DIR 的值，导致每次调用都误报错。
     const fromEnv = await sh('echo -n "$VPROBE_DIR"', 5000);
-    const envDir = String(fromEnv.output || "").trim();
+    let envDir = String(fromEnv.output || "").trim();
+    // 只取第一行，且必须以 / 开头 —— 不是就当作没设
+    envDir = envDir.split("\n")[0].trim();
+    if (envDir && envDir.charAt(0) !== "/") {
+        envDir = "";
+    }
     if (envDir) {
-        const check = await sh('test -f "' + envDir + '/vprobe.sh" && echo OK || echo NO', 5000);
+        if (!/^\/[A-Za-z0-9_\-.\/]+$/.test(envDir) || envDir.indexOf("..") >= 0) {
+            throw new Error(
+                "VPROBE_DIR 只能是不含特殊字符的绝对路径（不能有 ..、空格、引号、$ 等），" +
+                "当前值：" + envDir.slice(0, 120)
+            );
+        }
+        const check = await sh('test -f ' + shellQuote(envDir + '/vprobe.sh') + ' && echo OK || echo NO', 5000);
         if (check.output.indexOf("OK") >= 0) {
             resolvedScriptDir = envDir;
+            scriptDirVerified = true;
             return envDir;
         }
+        // 环境变量给了但文件不在，直接报错，不要悄悄回落到别处
+        throw new Error("VPROBE_DIR 指向的目录里没有 vprobe.sh：" + envDir);
     }
 
-    // 2. 常见位置
-    for (const dir of SCRIPT_CANDIDATES) {
-        const check = await sh('test -f "' + dir + '/vprobe.sh" && echo OK || echo NO', 5000);
-        if (check.output.indexOf("OK") >= 0) {
-            resolvedScriptDir = dir;
-            return dir;
+    // 2. 自带脚本（App 私有目录，每次执行前校验 hash）
+    const dir = await ensureScripts();
+    await verifyScripts(dir);
+
+    resolvedScriptDir = dir;
+    scriptDirVerified = true;
+    return dir;
+}
+
+/**
+ * 校验脚本完整性。
+ * 只有 hash 对得上才允许执行 —— 目录被换文件时立刻停手。
+ */
+async function verifyScripts(dir) {
+    for (const name of Object.keys(SCRIPT_HASHES)) {
+        const expected = SCRIPT_HASHES[name];
+        const r = await sh('sha256sum ' + shellQuote(dir + '/' + name) + ' 2>/dev/null', 8000);
+        const got = String(r.output || "").trim().split(/\s+/)[0] || "";
+        if (got !== expected) {
+            throw new Error(
+                "脚本校验失败：" + name + "\n" +
+                "  期望 " + expected.slice(0, 16) + "…\n" +
+                "  实际 " + (got ? got.slice(0, 16) + "…" : "读不到") + "\n" +
+                "脚本可能被改动或损坏。删掉 " + dir + " 后重新调用一次即可自动重装。"
+            );
         }
     }
-
-    // 3. 当前工作目录下找
-    const local = await sh('pwd && ls vprobe.sh 2>/dev/null', 5000);
-    const lines = String(local.output || "").split("\n").map(function (s) { return s.trim(); });
-    if (lines.length >= 2 && lines[1] === "vprobe.sh") {
-        resolvedScriptDir = lines[0];
-        return lines[0];
-    }
-
-    // 4. 自动释放自带的脚本
-    try {
-        const dir = await ensureScripts();
-        const check = await sh('test -f "' + dir + '/vprobe.sh" && echo OK || echo NO', 5000);
-        if (check.output.indexOf("OK") >= 0) {
-            resolvedScriptDir = dir;
-            return dir;
-        }
-    } catch (e) {
-        // 释放失败就走下面的错误提示
-    }
-
-    // 5. 最后才猜常见工作区结构（开发环境用，市场用户通常用不到）
-    const guess = await sh(
-        'ls -d /sdcard/*/*/projects/video_core /sdcard/*/projects/video_core /storage/emulated/0/*/*/projects/video_core /storage/emulated/0/*/projects/video_core 2>/dev/null | head -1',
-        10000
-    );
-    const hit = String(guess.output || "").trim();
-    if (hit && hit.indexOf("/") === 0) {
-        const check = await sh('test -f "' + hit + '/vprobe.sh" && echo OK || echo NO', 5000);
-        if (check.output.indexOf("OK") >= 0) {
-            resolvedScriptDir = hit;
-            return hit;
-        }
-    }
-
-    throw new Error(
-        "找不到 vprobe.sh，自动释放也失败。请确认 /sdcard 可写，" +
-        "或手动把脚本放到任一位置：" + SCRIPT_CANDIDATES.join(" / ") +
-        "，或设置环境变量 VPROBE_DIR 指向脚本目录。"
-    );
 }
 
 /**
@@ -289,6 +300,78 @@ async function sleep(ms) {
 
 // ---------------------------------------------------------------- 平台识别
 
+// 允许的域名白名单。
+// 以前判断「文本里出现过 douyin.com」就算抖音 —— 攻击者只要把
+// https://attacker.com/douyin.com 塞进来就能骗过判定，然后把插件
+// 导向自己的站点。现在只按 URL 的 host 精确匹配。
+const DOUYIN_HOSTS = [
+    "douyin.com",
+    "www.douyin.com",
+    "v.douyin.com",
+    "iesdouyin.com",
+    "www.iesdouyin.com",
+];
+
+// 抖音视频 CDN。播放地址实际落在这些域名下，跟分享页域名不是一回事。
+// 只放明确的 CDN 后缀，不做通配。
+//
+// 这几个域名是 2026-12-14 用真实分享链接抓到的实际播放地址 host：
+//   v5-default.365yg.com / v5-se-ex-mc-default.365yg.com
+//   api-play-hl.amemv.com / api-hl.amemv.com
+// 漏掉 365yg.com 会导致全部真实链接被误杀。
+const DOUYIN_CDN_HOSTS = [
+    "douyinvod.com",
+    "douyinstatic.com",
+    "365yg.com",       // 头条/抖音 CDN 主力域名
+    "amemv.com",
+    "bytecdn.cn",
+    "byteimg.com",
+    "ibytedtos.com",
+    "zjcdn.com",
+    "ixigua.com",
+    "pstatp.com",
+    "snssdk.com",
+];
+const BILI_HOSTS = [
+    "b23.tv",
+    "www.b23.tv",
+    "bili2233.cn",
+    "www.bili2233.cn",
+    "bilibili.com",
+    "www.bilibili.com",
+    "m.bilibili.com",
+];
+
+/**
+ * 取出文本里第一个 http(s) URL 的 host。
+ * 用 URL 解析而不是正则抠串，避免 "attacker.com/douyin.com" 这种绕过。
+ * 解析不了就返回空串。
+ */
+function firstUrlHost(text) {
+    const m = String(text || "").match(/https?:\/\/[^\s"'<>]+/i);
+    if (!m) return "";
+    try {
+        return new URL(m[0]).hostname.toLowerCase();
+    } catch (e) {
+        return "";
+    }
+}
+
+/**
+ * host 是否在白名单里（含子域名）。
+ * 只允许「等于」或「以 .域名 结尾」，不允许前缀伪造。
+ */
+function hostAllowed(host, list) {
+    if (!host) return false;
+    const h = String(host).toLowerCase().replace(/\.$/, "");
+    for (let i = 0; i < list.length; i++) {
+        const d = list[i];
+        if (h === d) return true;
+        if (h.length > d.length && h.slice(-(d.length + 1)) === "." + d) return true;
+    }
+    return false;
+}
+
 function detectPlatform(source) {
     const text = String(source || "").trim();
 
@@ -306,19 +389,31 @@ function detectPlatform(source) {
     if (/^BV[0-9A-Za-z]{10}$/.test(text)) {
         return { kind: "bilibili", bvid: text };
     }
+
+    // 带链接的：先看 host，不猜
+    const host = firstUrlHost(text);
+    if (host) {
+        // B站
+        if (hostAllowed(host, BILI_HOSTS)) {
+            // 完整链接里可能直接带 BV，能省一次跳转
+            const bv = text.match(/(BV[0-9A-Za-z]{10})/);
+            if (bv && /bilibili\.com\/video/i.test(text)) {
+                return { kind: "bilibili", bvid: bv[1] };
+            }
+            return { kind: "bilibili_short", raw: text };
+        }
+        // 抖音
+        if (hostAllowed(host, DOUYIN_HOSTS)) {
+            return { kind: "douyin", raw: text };
+        }
+        // 认得出是链接，但不是支持的站点
+        return { kind: "unknown_host", raw: text, host: host };
+    }
+
+    // 没有链接，但裸 BV 号混在文字里（用户粘了带标题的分享）
     const bvMatch = text.match(/(BV[0-9A-Za-z]{10})/);
     if (bvMatch) {
         return { kind: "bilibili", bvid: bvMatch[1] };
-    }
-
-    // B站短链（b23.tv / bili2233.cn 等）——需要先展开
-    if (/b23\.tv|bili2233\.cn|bilibili\.com\/video/i.test(text)) {
-        return { kind: "bilibili_short", raw: text };
-    }
-
-    // 抖音
-    if (/douyin\.com/i.test(text) || /v\.douyin/i.test(text)) {
-        return { kind: "douyin", raw: text };
     }
 
     return { kind: "unknown", raw: text };
@@ -524,11 +619,30 @@ async function watchScreen(params, log) {
  * 必须：真实浏览器打开分享页 → 页面内 fetch 接口 → 拿 play_addr。
  */
 async function resolveDouyin(input, log) {
-    // 1. 从口令里提取短链
-    const urlMatch = String(input).match(/https?:\/\/[^\s]*douyin[^\s]*/i);
-    const shortUrl = urlMatch ? urlMatch[0] : String(input).trim();
+    // 1. 提取 URL，并确认 host 真的是抖音
+    const urlMatch = String(input).match(/https?:\/\/[^\s"'<>]+/i);
+    if (!urlMatch) {
+        throw new Error("分享口令里找不到链接");
+    }
+    const shortUrl = urlMatch[0];
 
-    log("抖音短链: " + shortUrl);
+    let parsed;
+    try {
+        parsed = new URL(shortUrl);
+    } catch (e) {
+        throw new Error("链接格式不合法：" + shortUrl.slice(0, 120));
+    }
+    if (parsed.protocol !== "https:") {
+        throw new Error("只接受 https 链接，收到：" + parsed.protocol);
+    }
+    if (!hostAllowed(parsed.hostname, DOUYIN_HOSTS)) {
+        throw new Error(
+            "这不是抖音的链接：" + parsed.hostname + "\n" +
+            "只接受这些域名：" + DOUYIN_HOSTS.join(" / ")
+        );
+    }
+
+    log("抖音链接: " + shortUrl);
 
     // 2. 浏览器打开分享页（这一步会建立 Cookie 和设备指纹）
     await toolCall("browser:goto", { url: shortUrl });
@@ -540,7 +654,28 @@ async function resolveDouyin(input, log) {
         // 等待失败不致命，继续尝试
     }
 
-    // 3. 拿视频 ID：先读当前 URL，读不到再从页面内容里找
+    // 3. 跳转后二次校验：页面最终落在哪，必须还是抖音。
+    //    这一步挡的是「抖音短链 302 到第三方站点」这种情况。
+    const landedRaw = await toolCall("browser:run_code", {
+        code: "return location.href;",
+    });
+    const landed = unwrapText(landedRaw);
+
+    let landedHost = "";
+    try {
+        landedHost = new URL(landed).hostname.toLowerCase();
+    } catch (e) {
+        throw new Error("读不到跳转后的地址：" + landed.slice(0, 120));
+    }
+    if (!hostAllowed(landedHost, DOUYIN_HOSTS)) {
+        throw new Error(
+            "链接跳转到了非抖音站点，已中止。\n" +
+            "  最终地址：" + landed.slice(0, 160) + "\n" +
+            "  域名：" + landedHost
+        );
+    }
+
+    // 4. 拿视频 ID：先读当前 URL，读不到再从页面内容里找
     let videoId = "";
 
     const idRaw = await toolCall("browser:run_code", {
@@ -552,37 +687,53 @@ async function resolveDouyin(input, log) {
     videoId = unwrapText(idRaw);
 
     // 兜底：从页面 DOM / 脚本里搜 ID
-    if (!videoId) {
+    if (!/^\d{10,}$/.test(videoId)) {
         const fallback = await toolCall("browser:run_code", {
             code:
                 "const html = document.documentElement.innerHTML;" +
                 "let m = html.match(/\\/video\\/(\\d{15,})/) || html.match(/aweme_id['\\\"]?\\s*[:=]\\s*['\\\"]?(\\d{15,})/);" +
                 "if (m) return m[1];" +
-                "const u = location.href;" +
-                "return u;",
+                "return '';",
         });
         const got = unwrapText(fallback);
-        if (/^\d{15,}$/.test(got)) {
+        if (/^\d{10,}$/.test(got)) {
             videoId = got;
         } else {
-            // 把当前 URL 也带出来，方便排查
-            throw new Error("拿不到抖音视频 ID，当前页面: " + got.slice(0, 200));
+            throw new Error(
+                "拿不到抖音视频 ID，当前页面：" + landed.slice(0, 160)
+            );
         }
+    }
+
+    // ID 只允许数字，防止它被拼进下面的请求时带出别的东西
+    if (!/^\d{10,25}$/.test(videoId)) {
+        throw new Error("抖音视频 ID 格式异常：" + videoId.slice(0, 40));
     }
 
     log("视频 ID: " + videoId);
 
-    // 4. 页面内 fetch 详情接口（带上了浏览器的 Cookie）
+    // 5. 页面内 fetch 详情接口。
+    //    关键修复：以前用的是相对路径 '/aweme/...'，会打到「当前页面所在站点」。
+    //    配合前面那条 host 判定漏洞，攻击者能自己返回一份伪造的 JSON 来控制播放地址。
+    //    现在写死绝对 URL，只能打抖音的接口。
+    //
+    //    注意：这里必须带上 Cookie（不能用 credentials: 'omit'）。
+    //    抖音风控会检查登录态，omit 之后接口返回 200 但响应体是空字符串。
+    //    实测 2026-12-14：omit → len 0；默认（同源带 Cookie）→ len 61154。
+    const API_BASE = "https://www.douyin.com";
     const detailRaw = await toolCall("browser:run_code", {
         code:
-            "const r = await fetch('/aweme/v1/web/aweme/detail/?aweme_id=" + videoId + "'," +
-            " { headers: { referer: location.href } });" +
-            "const d = await r.json();" +
-            "const v = d.aweme_detail;" +
+            "const r = await fetch('" + API_BASE + "/aweme/v1/web/aweme/detail/?aweme_id=" + videoId + "'," +
+            " { headers: { referer: '" + API_BASE + "/' } });" +
+            "if (!r.ok) return JSON.stringify({ error: 'http ' + r.status });" +
+            "const txt = await r.text();" +
+            "if (!txt) return JSON.stringify({ error: 'empty response' });" +
+            "let d; try { d = JSON.parse(txt); } catch (e) { return JSON.stringify({ error: 'bad json' }); }" +
+            "const v = d && d.aweme_detail;" +
             "if (!v) return JSON.stringify({ error: 'no aweme_detail' });" +
             "const urls = (v.video && v.video.play_addr && v.video.play_addr.url_list) || [];" +
             "return JSON.stringify({" +
-            "  desc: v.desc || ''," +
+            "  desc: String(v.desc || '').slice(0, 120)," +
             "  duration: (v.video && v.video.duration) || 0," +
             "  urls: urls" +
             "});",
@@ -596,28 +747,59 @@ async function resolveDouyin(input, log) {
         throw new Error("解析抖音接口返回失败: " + unwrapText(detailRaw).slice(0, 200));
     }
 
-    if (detail.error || !detail.urls || detail.urls.length === 0) {
+    if (detail.error) {
+        throw new Error("抖音接口返回错误：" + String(detail.error).slice(0, 120));
+    }
+    if (!detail.urls || !Array.isArray(detail.urls) || detail.urls.length === 0) {
         throw new Error("抖音接口没给播放地址");
+    }
+
+    // 6. 播放地址必须来自抖音自己的 CDN。
+    //    这一步是整条链路上最后一道关：即使前面被绕过，
+    //    拿到的地址也必须是抖音域名，不能是任意 URL。
+    let playUrl = "";
+    for (let i = 0; i < detail.urls.length; i++) {
+        const candidate = String(detail.urls[i] || "");
+        if (!/^https:\/\//i.test(candidate)) continue;
+        let h = "";
+        try {
+            h = new URL(candidate).hostname.toLowerCase();
+        } catch (e) {
+            continue;
+        }
+        if (hostAllowed(h, DOUYIN_HOSTS) || hostAllowed(h, DOUYIN_CDN_HOSTS)) {
+            playUrl = candidate;
+            break;
+        }
+    }
+    if (!playUrl) {
+        throw new Error(
+            "抖音返回的播放地址不在允许的域名内，已拒绝下载。\n" +
+            "  收到 " + detail.urls.length + " 个地址，全部被拒。"
+        );
     }
 
     log("标题: " + String(detail.desc).slice(0, 60));
     log("时长: " + Math.round((detail.duration || 0) / 1000) + "s");
 
-    // 5. 下载（抖音直链可以直接 wget，不挑 UA）
+    // 7. 下载。
+    //    关键修复：url 以前是双引号裸拼进 shell 命令的，
+    //    只要远端返回的字符串里带 " 或 $() 就能执行任意命令。
+    //    现在走 shellQuote，且文件名是本地生成的（只用数字 ID）。
     const outPath = CACHE_DIR + "/dy_" + videoId + ".mp4";
     const dl = await sh(
-        'mkdir -p ' + CACHE_DIR + ' && ' +
+        'mkdir -p ' + shellQuote(CACHE_DIR) + ' && ' +
         'wget -q --timeout=60 ' +
         "--header='User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15' " +
         "--header='Referer: https://www.iesdouyin.com/' " +
-        '-O "' + outPath + '" "' + detail.urls[0] + '" 2>&1; ' +
-        'echo "EXIT=$?"; ls -l "' + outPath + '" 2>&1',
+        '-O ' + shellQuote(outPath) + ' ' + shellQuote(playUrl) + ' 2>&1; ' +
+        'echo "EXIT=$?"; ls -l ' + shellQuote(outPath) + ' 2>&1',
         180000
     );
 
     log(dl.output);
 
-    const sizeCheck = await sh('stat -c %s "' + outPath + '" 2>/dev/null || echo 0');
+    const sizeCheck = await sh('stat -c %s ' + shellQuote(outPath) + ' 2>/dev/null || echo 0');
     const size = parseInt(sizeCheck.output.trim(), 10) || 0;
     if (size < 10000) {
         throw new Error("抖音视频下载失败（文件太小: " + size + " 字节）");
@@ -693,8 +875,23 @@ function base64Encode(text) {
  */
 async function expandBilibiliShort(input, log) {
     // 从文本里抠出 URL
-    const m = String(input).match(/https?:\/\/[^\s]+/);
+    const m = String(input).match(/https?:\/\/[^\s"'<>]+/);
     const url = m ? m[0] : String(input).trim();
+
+    // 域名校验：只允许 B站自己的短链域名。
+    // 不做这一步的话，任何站点都能被当成「B站短链」去请求。
+    let host = "";
+    try {
+        host = new URL(url).hostname.toLowerCase();
+    } catch (e) {
+        throw new Error("链接格式不合法：" + url.slice(0, 120));
+    }
+    if (!hostAllowed(host, BILI_HOSTS)) {
+        throw new Error(
+            "这不是 B站的链接：" + host + "\n" +
+            "只接受这些域名：" + BILI_HOSTS.join(" / ")
+        );
+    }
 
     log("B站短链: " + url);
 
@@ -705,11 +902,12 @@ async function expandBilibiliShort(input, log) {
         "  .then(r => { console.log(r.headers.get('location') || ''); })\n" +
         "  .catch(() => {});\n";
 
+    // b64 只含 A-Za-z0-9+/=，但仍走 shellQuote，不给任何拼接留口子
     const b64 = base64Encode(js);
     const cmd =
-        "mkdir -p /tmp/vprobe_cache && " +
-        "echo '" + b64 + "' | base64 -d > /tmp/vprobe_cache/expand.js && " +
-        "node /tmp/vprobe_cache/expand.js";
+        "mkdir -p " + shellQuote(CACHE_DIR) + " && " +
+        "echo " + shellQuote(b64) + " | base64 -d > " + shellQuote(CACHE_DIR + "/expand.js") + " && " +
+        "node " + shellQuote(CACHE_DIR + "/expand.js");
 
     const res = await sh(cmd, 30000);
     const loc = String(res.output || "").trim();
@@ -743,8 +941,12 @@ async function runCleanup(days, log) {
     const dn = Number(days);
     const d = (isNaN(dn) || dn < 0) ? 3 : dn;
 
-    let cmd = 'cd "' + scriptDir + '" && bash cleanup.sh --run --days ' + d +
-              ' --cache-days ' + Math.max(0, d - 2) + ' --json';
+    // 全部走 shellQuote：scriptDir 可能来自 VPROBE_DIR（用户自定义），
+    // 以前这里是双引号裸拼。
+    // cache-days 单独算：只在 d>0 时才比 d 小，d=0 时也是 0（全清）。
+    const cacheDays = d === 0 ? 0 : Math.max(0, d - 2);
+    let cmd = 'cd ' + shellQuote(scriptDir) + ' && bash cleanup.sh --run --days ' + d +
+              ' --cache-days ' + cacheDays + ' --json';
 
     log("清理: " + cmd);
 
@@ -854,6 +1056,13 @@ async function probe(params) {
             target = await resolveBilibili(bvid, log);
         } else if (platform.kind === "douyin") {
             target = await resolveDouyin(platform.raw, log);
+        } else if (platform.kind === "unknown_host") {
+            return fail(
+                "这个链接不是支持的站点：" + platform.host + "\n" +
+                "只支持 B站（" + BILI_HOSTS.slice(0, 3).join(" / ") + " …）和抖音（" + DOUYIN_HOSTS.slice(0, 2).join(" / ") + " …）。\n" +
+                "本地的视频文件请用 /sdcard/ 开头的绝对路径。",
+                { logs: logs }
+            );
         } else if (platform.kind === "unsafe_path") {
             return fail(
                 "路径里含有不安全字符（如 ; $ ` | & 等），已拒绝执行。\n" +
@@ -938,9 +1147,9 @@ async function probe(params) {
         } else if (/ffmpeg|ffprobe/.test(stderrText) && /not found|No such/.test(stderrText)) {
             hint = "\n\n→ 环境里缺 ffmpeg。跑一次环境恢复：\n" +
                    "  apk add ffmpeg（proot Alpine）";
-        } else if (/找不到 vprobe.sh/.test(stderrText)) {
-            hint = "\n\n→ 找不到抽帧脚本。请把它放到 /sdcard/Download/video_core/，" +
-                   "或用环境变量 VPROBE_DIR 指向脚本目录。";
+        } else if (/找不到 vprobe\.sh/.test(stderrText)) {
+            hint = "\n\n→ 找不到抽帧脚本。删掉 " + SCRIPT_DIR + " 后重新调用一次，" +
+                   "插件会自动释放。";
         } else if (!stderrText) {
             hint = "\n\n→ 脚本没有任何输出就退出了。可能是环境问题，试试：\n" +
                    "  apk add ffmpeg（proot Alpine）";

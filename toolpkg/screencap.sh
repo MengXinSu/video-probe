@@ -64,11 +64,13 @@ if [ -z "$OUT_FILE" ]; then
     OUT_FILE="/sdcard/Download/vprobe_out/screen_$(date +%s).jpg"
 fi
 
-# 输出文件必须落在 /sdcard 下
+# 输出文件必须落在允许的目录下。
+# 以前只允许 /sdcard，现在脚本本体搬到 proot 私有目录了，
+# 所以额外允许 /root/.video_core/out（本机自测用）。
 case "$OUT_FILE" in
-    /sdcard/*) ;;
+    /sdcard/*|/root/.video_core/*) ;;
     *)
-        echo "输出文件必须在 /sdcard 下：$OUT_FILE" >&2
+        echo "输出文件必须在 /sdcard 或 /root/.video_core 下：$OUT_FILE" >&2
         exit 2
         ;;
 esac
@@ -78,6 +80,24 @@ case "$OUT_FILE" in
         exit 2
         ;;
 esac
+
+# 网格每维上限，防止拿超大网格把内存打爆
+if [ "$COLS" -lt 1 ] || [ "$ROWS" -lt 1 ] || [ $(( COLS * ROWS )) -gt 64 ]; then
+    echo "网格超范围：各维至少 1，总数不超过 64" >&2
+    exit 2
+fi
+
+# 阈值必须是非负整数
+if ! [[ "$THRESHOLD" =~ ^[0-9]+$ ]]; then
+    echo "阈值必须是非负整数，收到：$THRESHOLD" >&2
+    exit 2
+fi
+
+# 单格宽度范围
+if ! [[ "$TILE" =~ ^[0-9]+$ ]] || [ "$TILE" -lt 240 ] || [ "$TILE" -gt 1280 ]; then
+    echo "单格宽度应在 240-1280 之间，收到：$TILE" >&2
+    exit 2
+fi
 
 mkdir -p "$(dirname "$OUT_FILE")"
 
